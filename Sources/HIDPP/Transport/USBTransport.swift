@@ -910,7 +910,9 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
     /// Start a background timer that periodically retries IOHIDDeviceOpen for a BLE device.
     private func startBLERetryTimer(uid: String) {
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
-        timer.schedule(deadline: .now() + bleRetryInterval, repeating: bleRetryInterval)
+        // First attempt soon (connection setup usually settles within a
+        // second); then fall back to the steady retry cadence.
+        timer.schedule(deadline: .now() + 0.75, repeating: bleRetryInterval)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard let entry = self.pendingBLEDevices[uid] else {

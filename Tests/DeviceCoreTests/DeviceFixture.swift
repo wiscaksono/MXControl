@@ -16,6 +16,9 @@ final class StubHIDTransport: HIDTransport, @unchecked Sendable {
     private var responses: [String: HIDPPResponse] = [:]
     private(set) var sent: [Sent] = []
 
+    /// When true, every send throws .timeout (device unreachable).
+    var shouldFail = false
+
     func respond(featureIndex: UInt8, functionId: UInt8, params: [UInt8]) {
         responses["\(featureIndex):\(functionId)"] = HIDPPResponse(
             reportId: .long,
@@ -34,6 +37,7 @@ final class StubHIDTransport: HIDTransport, @unchecked Sendable {
         softwareId: UInt8,
         params: [UInt8]
     ) async throws -> HIDPPResponse {
+        if shouldFail { throw HIDPPError.timeout }
         sent.append(Sent(featureIndex: featureIndex, functionId: functionId, params: params))
         if let response = responses["\(featureIndex):\(functionId)"] {
             return response

@@ -48,6 +48,8 @@ public struct DeviceChange: Equatable, Sendable {
 /// The seam between the UI layer and real hardware. Views never import HID++.
 public protocol DeviceService: Sendable {
     func scan() async -> DeviceSnapshot
+    /// Scan with an explicit reprobe even when devices are already known.
+    func scan(force: Bool) async -> DeviceSnapshot
     /// Fresh state without a discovery round trip.
     func refresh() async -> DeviceSnapshot?
     /// Returns a fresh snapshot after the write, when the service can provide
@@ -58,6 +60,10 @@ public protocol DeviceService: Sendable {
 }
 
 public extension DeviceService {
+    func scan(force: Bool) async -> DeviceSnapshot {
+        await scan()
+    }
+
     func refresh() async -> DeviceSnapshot? {
         nil
     }

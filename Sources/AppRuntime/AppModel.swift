@@ -155,7 +155,7 @@ public final class AppModel {
         case .finishOnboarding:
             finishOnboarding()
         case .refresh:
-            refresh()
+            refresh(force: true)
         case .quit:
             break // handled in the app layer, which owns NSApp
         default:
@@ -163,7 +163,7 @@ public final class AppModel {
         }
     }
 
-    private func refresh() {
+    private func refresh(force: Bool = false) {
         guard state.permissions.requiredGranted else {
             state.showsOnboarding = true
             return
@@ -177,7 +177,7 @@ public final class AppModel {
             try? await Task.sleep(for: scanDelay)
             guard !Task.isCancelled else { return }
 
-            let snapshot = await service.scan()
+            let snapshot = await service.scan(force: force)
             guard !Task.isCancelled else { return }
             state.finishScan(
                 devices: snapshot.devices,

@@ -2,6 +2,24 @@
 
 All notable changes to MXControl. Format follows Keep a Changelog.
 
+## [0.4.3] - 2026-12-11
+
+### Fixed
+
+- "Scan again" now reprobes when the device list is empty. Scan used to call
+  `startDiscovery()`, which no-ops while a transport exists, so an empty first
+  probe could never recover without restarting the app.
+- Scan waits for the receiver probe to finish instead of a fixed 3-second
+  deadline, and reprobing no longer wipes known devices. Opening the popover
+  no longer flickers the device list empty.
+- A device switched from Bolt to Bluetooth now appears without a rescan or
+  restart: the stale USB entry is evicted when it stops answering instead of
+  dedup-blocking BLE forever. The first BLE open retry also fires after 0.75s
+  instead of 5s.
+- Switching a device back from Bluetooth to the Bolt receiver also updates
+  the app without a restart: BLE removal reprobes the receiver. The refresh
+  button likewise forces a non-destructive reprobe.
+
 ## [0.4.2] - 2026-11-03
 
 ### Added

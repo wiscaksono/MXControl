@@ -82,18 +82,24 @@ public final class DeviceCoreRuntime {
         MicMuteEngine.shared.restoreForTermination()
     }
 
-    public func scan() async -> DeviceSnapshot {
-        if manager.devices.isEmpty, !manager.isScanning {
-            manager.startDiscovery()
-        } else if !manager.isScanning {
+    public func scan(force: Bool = false) async -> DeviceSnapshot {
+        // startDiscovery() no-ops while a transport exists, and a probe that
+        // finished empty leaves the transport open. Rescan (stop + start) is
+        // the only path that reprobes. Automatic scans reprobe only when
+        // nothing is known yet; an explicit refresh forces it. The probe
+        // swaps devices in as it finds them, so a forced rescan no longer
+        // wipes the visible list while it runs.
+        if !manager.isScanning, (manager.devices.isEmpty || force) {
             manager.rescan()
         }
 
-        // Give discovery a moment; the UI already shows a scanning state.
-        let deadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < deadline {
+        // Wait for the probe itself instead of a fixed UI deadline. A full
+        // receiver probe (absent-index timeouts plus capability load) takes
+        // far longer than 3s; returning early snapshots an empty in-flight
+        // probe and adopts it as the final state.
+        let deadline = ContinuousClock.now + .seconds(15)
+        while manager.isScanning, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(150))
-            if !manager.isScanning, !manager.devices.isEmpty { break }
         }
         let result = snapshot()
         logger.info(
@@ -431,7 +437,11 @@ public struct HIDPPDeviceService: DeviceService {
     public init() {}
 
     public func scan() async -> DeviceSnapshot {
-        await DeviceCoreRuntime.shared.scan()
+        await DeviceCoreRuntime.shared.scan(force: false)
+    }
+
+    public func scan(force: Bool) async -> DeviceSnapshot {
+        await DeviceCoreRuntime.shared.scan(force: force)
     }
 
     public func refresh() async -> DeviceSnapshot? {

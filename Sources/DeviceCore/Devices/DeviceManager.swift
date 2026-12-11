@@ -45,13 +45,17 @@ final class DeviceManager {
     private var usbDeviceNames: Set<String> = []
 
     /// Track transport type per device (by LogiDevice.id).
-    private(set) var deviceTransportType: [UUID: TransportType] = [:]
+    var deviceTransportType: [UUID: TransportType] = [:]
 
     /// Map from IOKit device UID → LogiDevice.id, for removal routing.
     private var uidToDeviceId: [String: UUID] = [:]
 
     /// Map from LogiDevice.id → IOKit device UID, for send routing.
     private var deviceIdToUID: [UUID: String] = [:]
+
+    /// Last Bolt receiver that was probed. Used to reprobe after a BLE device
+    /// leaves, since it may have rejoined the receiver via host switch.
+    private var lastReceiverUID: String?
 
     /// BLE device UIDs currently being initialized — prevents concurrent init from re-enumeration.
     private var initializingBLEUIDs: Set<String> = []
@@ -256,6 +260,7 @@ final class DeviceManager {
     ///    (saved preferences are re-applied during capability load).
     private func probeReceiverDevices(receiverUID: String) async {
         guard let transport else { return }
+        lastReceiverUID = receiverUID
         guard !isProbing else {
             debugLog("[DeviceManager] probeReceiverDevices: already probing, skipping")
             return
@@ -263,8 +268,13 @@ final class DeviceManager {
         let generation = discoveryGeneration
         isProbing = true
         defer {
-            // A newer session owns isProbing now; do not clear its marker.
-            if generation == discoveryGeneration { isProbing = false }
+            // A newer session owns the flags now; do not clear its markers.
+            // A same-generation exit (including abort paths) must never strand
+            // isScanning/isProbing true, which would block every later probe.
+            if generation == discoveryGeneration {
+                isProbing = false
+                isScanning = false
+            }
         }
 
         statusMessage = "Probing receiver for devices..."
@@ -309,7 +319,20 @@ final class DeviceManager {
                 }
 
                 discovered.append(device)
-                uidToDeviceId["\(receiverUID):\(index)"] = device.id
+
+                // Swap this index in immediately so the list shows the device
+                // as soon as it loads instead of after every absent-index
+                // timeout in the probe. The completion pass below evicts
+                // same-receiver devices this probe did not rediscover.
+                let key = "\(receiverUID):\(index)"
+                if let oldId = uidToDeviceId[key] {
+                    devices.removeAll { $0.id == oldId }
+                    deviceTransportType.removeValue(forKey: oldId)
+                    deviceIdToUID.removeValue(forKey: oldId)
+                }
+                devices.append(device)
+                deviceTransportType[device.id] = .usb
+                uidToDeviceId[key] = device.id
                 deviceIdToUID[device.id] = receiverUID
 
             } catch let error as HIDPPError {
@@ -331,11 +354,21 @@ final class DeviceManager {
         // A rescan may have replaced this session while the last probe ran.
         guard generation == discoveryGeneration, self.transport === transport else { return }
 
-        // Add USB devices to list (keep any existing BLE-only devices)
-        for device in discovered {
-            devices.append(device)
-            deviceTransportType[device.id] = .usb
+        // Evict USB devices from this receiver that this probe did not
+        // rediscover (switched off or moved to BLE). Devices found by this
+        // probe were already swapped in per index above.
+        let discoveredIds = Set(discovered.map(\.id))
+        let staleIds = devices.filter {
+            deviceTransportType[$0.id] == .usb
+                && deviceIdToUID[$0.id] == receiverUID
+                && !discoveredIds.contains($0.id)
+        }.map(\.id)
+        for id in staleIds {
+            deviceTransportType.removeValue(forKey: id)
+            deviceIdToUID.removeValue(forKey: id)
         }
+        uidToDeviceId = uidToDeviceId.filter { !staleIds.contains($0.value) }
+        devices.removeAll { staleIds.contains($0.id) }
 
         isScanning = false
         updateStatus()
@@ -383,18 +416,25 @@ final class DeviceManager {
             return
         }
 
-        // Dedup: skip if same device name already found via USB
-        if usbDeviceNames.contains(info.name) {
-            debugLog("[DeviceManager] BLE IOKit skip \(info.name) — already on USB")
-            logger.info("[DeviceManager] Skipping BLE device \(info.name, privacy: .public) — already connected via USB")
-            return
-        }
-
         let generation = discoveryGeneration
         initializingBLEUIDs.insert(info.uid)
         defer {
             if generation == discoveryGeneration {
                 initializingBLEUIDs.remove(info.uid)
+                // Same-generation aborts must not strand the scanning flag.
+                isScanning = false
+            }
+        }
+
+        // Dedup: prefer USB when the same device is really on the receiver.
+        // A device switched to BLE never triggers a USB removal (the receiver
+        // stays plugged in), so evict the stale USB incarnation when it no
+        // longer answers instead of skipping BLE forever.
+        if usbDeviceNames.contains(info.name) {
+            guard await evictStaleUSBDeviceIfDead(name: info.name) else {
+                debugLog("[DeviceManager] BLE IOKit skip \(info.name) — already on USB")
+                logger.info("[DeviceManager] Skipping BLE device \(info.name, privacy: .public) — already connected via USB")
+                return
             }
         }
 
@@ -530,8 +570,10 @@ final class DeviceManager {
             return
         }
         if usbDeviceNames.contains(name) {
-            debugLog("[DeviceManager] CB skip \(name) — already on USB")
-            return
+            guard await evictStaleUSBDeviceIfDead(name: name) else {
+                debugLog("[DeviceManager] CB skip \(name) — already on USB")
+                return
+            }
         }
         // Dedup: skip if already initialized via IOKit BLE (full HID++)
         if devices.contains(where: { $0.name == name }) {
@@ -550,11 +592,13 @@ final class DeviceManager {
         do {
             let info = try await infoService.open()
 
-            // Dedup: skip if same device already found via USB
+            // Dedup: skip if same device really is on USB (see BLE IOKit path)
             if usbDeviceNames.contains(info.name) {
-                debugLog("[DeviceManager] CB skip \(info.name) — already on USB (post-read dedup)")
-                infoService.close()
-                return
+                guard await evictStaleUSBDeviceIfDead(name: info.name) else {
+                    debugLog("[DeviceManager] CB skip \(info.name) — already on USB (post-read dedup)")
+                    infoService.close()
+                    return
+                }
             }
 
             // Also check if already in BLE device list
@@ -612,14 +656,29 @@ final class DeviceManager {
         }
 
         // Remove from BLE device list
+        let wasListed = bleDevices.contains { $0.peripheralId == peripheralId }
         bleDevices.removeAll { $0.peripheralId == peripheralId }
         initializedCBPeripherals.remove(peripheralId)
 
         updateStatus()
         refreshMicMuteState()
+
+        if wasListed {
+            reprobeReceiverAfterBLERemoval()
+        }
     }
 
     // MARK: - Device Removal
+
+    /// A device that just left BLE may have rejoined the Bolt receiver (host
+    /// switch on the device). The receiver never re-matches, so reprobe it
+    /// explicitly or the device stays invisible until restart/rescan.
+    private func reprobeReceiverAfterBLERemoval() {
+        guard let receiverUID = lastReceiverUID, !isProbing else { return }
+        Task { @MainActor [weak self] in
+            await self?.probeReceiverDevices(receiverUID: receiverUID)
+        }
+    }
 
     private func handleDeviceRemoved(info: IOKitDeviceInfo) {
         debugLog("[DeviceManager] Device removed: \(info.name) uid=\(info.uid) type=\(info.transport.rawValue)")
@@ -650,14 +709,20 @@ final class DeviceManager {
             transport?.resetNotifiedBLEDevices()
 
         case .ble:
-            // BLE device removed — remove just that device
+            // BLE device removed — remove just that device, then reprobe the
+            // receiver: the device may have rejoined it via host switch.
+            var wasTracked = false
             if let deviceId = uidToDeviceId[info.uid] {
+                wasTracked = true
                 devices.removeAll { $0.id == deviceId }
                 deviceTransportType.removeValue(forKey: deviceId)
                 deviceIdToUID.removeValue(forKey: deviceId)
             }
             uidToDeviceId.removeValue(forKey: info.uid)
             initializedBLEUIDs.remove(info.uid)
+            if wasTracked {
+                reprobeReceiverAfterBLERemoval()
+            }
         }
 
         if devices.isEmpty {
@@ -701,6 +766,52 @@ final class DeviceManager {
 
     /// Remove a BLE-discovered device if USB found the same device (by name).
     /// USB is preferred due to lower latency.
+    /// Evict the stale USB incarnation of a device that no longer answers on
+    /// the receiver, so its BLE connection can proceed. Returns true when BLE
+    /// may proceed (device dead on USB, or no USB entry exists), false when
+    /// the device is genuinely dual-connected and USB keeps preference.
+    func evictStaleUSBDeviceIfDead(name: String) async -> Bool {
+        guard let stale = devices.first(where: { $0.name == name && deviceTransportType[$0.id] == .usb }) else {
+            usbDeviceNames.remove(name)
+            return true
+        }
+        guard await pingDevice(stale) == false else { return false }
+
+        logger.info("[DeviceManager] \(name, privacy: .public) no longer answers on USB — evicting stale entry")
+        devices.removeAll { $0.id == stale.id }
+        deviceTransportType.removeValue(forKey: stale.id)
+        deviceIdToUID.removeValue(forKey: stale.id)
+        uidToDeviceId = uidToDeviceId.filter { $0.value != stale.id }
+        usbDeviceNames.remove(name)
+        return true
+    }
+
+    /// Root ping (feature 0, function 1) raced against a short timeout.
+    func pingDevice(_ device: LogiDevice, timeout: TimeInterval = 0.8) async -> Bool {
+        do {
+            _ = try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    _ = try await device.transport.send(
+                        deviceIndex: device.deviceIndex,
+                        featureIndex: 0x00,
+                        functionId: 0x01,
+                        softwareId: 0x01,
+                        params: [0x00, 0x00, 0xAA]
+                    )
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeout))
+                    throw HIDPPError.timeout
+                }
+                try await group.next()
+                group.cancelAll()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private func removeDuplicateBLEDevice(name: String) {
         // Remove from IOKit BLE devices
         if let bleDevice = devices.first(where: {
@@ -882,8 +993,19 @@ final class DeviceManager {
 
     /// Full rescan: stop discovery, drop all state, start over.
     func rescan() {
+        // Keep current devices (and their identity maps) visible while
+        // reprobing: the probe swaps each index in as it loads and evicts
+        // same-receiver devices it did not rediscover. Clearing here made
+        // the list flicker empty for the whole probe duration.
+        let savedTransportType = deviceTransportType
+        let savedUIDToDeviceId = uidToDeviceId
+        let savedDeviceIdToUID = deviceIdToUID
+        let savedUSBNames = usbDeviceNames
         stopDiscovery()
-        devices.removeAll()
+        deviceTransportType = savedTransportType
+        uidToDeviceId = savedUIDToDeviceId
+        deviceIdToUID = savedDeviceIdToUID
+        usbDeviceNames = savedUSBNames
         startDiscovery()
     }
 

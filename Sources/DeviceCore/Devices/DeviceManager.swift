@@ -6,6 +6,15 @@ import IOKit.hid
 import Observation
 import os
 
+/// Minimal GATT session surface used by `DeviceManager` and tests.
+protocol BLEInfoSession: AnyObject {
+    var onUpdate: ((BLEPeripheralInfo) -> Void)? { get set }
+    func open() async throws -> BLEPeripheralInfo
+    func close()
+}
+
+extension BLEInfoService: BLEInfoSession {}
+
 /// Timing knobs for discovery, retry and sleep/wake recovery.
 public struct DeviceTimings: Sendable {
     public var batteryRefreshInterval: TimeInterval
@@ -123,7 +132,7 @@ final class DeviceManager {
     private var bleScanner: BLEScanner?
 
     /// Active BLEInfoService instances, keyed by CBPeripheral UUID.
-    private var bleInfoServices: [UUID: BLEInfoService] = [:]
+    private var bleInfoServices: [UUID: any BLEInfoSession] = [:]
 
     /// BLE-only devices discovered via CoreBluetooth (battery + device info only).
     /// These are NOT full LogiDevice instances — HID++ is inaccessible via BLE.
@@ -430,7 +439,23 @@ final class DeviceManager {
     }
 
     private func hasUSBDevice(named name: String) -> Bool {
-        devices.contains { $0.name == name && deviceTransportType[$0.id] == .usb }
+        devices.contains {
+            $0.isSessionActive
+                && deviceTransportType[$0.id] == .usb
+                && BLEDeviceMatcher.matches($0.name, name)
+        }
+    }
+
+    private func activeHIDDevice(matchingName name: String) -> LogiDevice? {
+        devices.first {
+            $0.isSessionActive && BLEDeviceMatcher.matches($0.name, name)
+        }
+    }
+
+    private func activeHIDDevice(matchingBLE info: BLEPeripheralInfo) -> LogiDevice? {
+        devices.first {
+            $0.isSessionActive && BLEDeviceMatcher.matches(hidName: $0.name, bleInfo: info)
+        }
     }
 
     /// Whether another active device already owns this transport UID + index.
@@ -784,10 +809,14 @@ final class DeviceManager {
         // Guard: skip if this UID is already being initialized, was already initialized, or permanently failed
         if initializingBLEUIDs.contains(info.uid) {
             debugLog("[DeviceManager] BLE IOKit skip \(info.name) — already initializing uid=\(info.uid)")
+            purgeCoreBluetoothDuplicates(matching: info.name)
             return
         }
         if initializedBLEUIDs.contains(info.uid) {
             debugLog("[DeviceManager] BLE IOKit skip \(info.name) — already initialized uid=\(info.uid)")
+            let existingName = uidToDeviceId[info.uid]
+                .flatMap { id in devices.first(where: { $0.id == id })?.name }
+            purgeCoreBluetoothDuplicates(matching: existingName ?? info.name)
             return
         }
 
@@ -811,6 +840,7 @@ final class DeviceManager {
             guard await evictStaleUSBDeviceIfDead(name: info.name) else {
                 debugLog("[DeviceManager] BLE IOKit skip \(info.name) — already on USB")
                 MXLog.discovery.info("[DeviceManager] Skipping BLE device \(info.name, privacy: .public) — already connected via USB")
+                purgeCoreBluetoothDuplicates(matching: info.name)
                 scheduleBLEDedupRetry(info: info, generation: generation, attempt: dedupAttempt)
                 return
             }
@@ -852,6 +882,7 @@ final class DeviceManager {
                 guard generation == discoveryGeneration, self.transport === transport else { return }
                 guard evicted else {
                     debugLog("[DeviceManager] BLE IOKit skip \(device.name) — already on USB (post-init dedup)")
+                    purgeCoreBluetoothDuplicates(matching: device.name)
                     scheduleBLEDedupRetry(info: info, generation: generation, attempt: dedupAttempt)
                     return
                 }
@@ -880,6 +911,7 @@ final class DeviceManager {
             MXLog.discovery.info(
                 "[Discovery] ble.init.ready name=\(device.name, privacy: .public) uid=\(String(info.uid.suffix(8)), privacy: .public) index=\(device.deviceIndex, privacy: .public)"
             )
+            purgeCoreBluetoothDuplicates(matching: device.name)
             setupNotificationRouting()
             updateStatus()
             postDeviceStateChanged()
@@ -904,17 +936,6 @@ final class DeviceManager {
             // Refresh the hi-res fast-path entry now that the feature index is known.
             setupNotificationRouting()
             postDeviceStateChanged()
-
-            // Remove duplicate CB BLEPeripheralInfo (if CoreBluetooth scanner already read battery)
-            if let idx = bleDevices.firstIndex(where: { $0.name == device.name }) {
-                let peripheralId = bleDevices[idx].peripheralId
-                debugLog("[DeviceManager] Removing CB duplicate for \(device.name) — IOKit HID++ preferred")
-                bleDevices.remove(at: idx)
-                if let svc = bleInfoServices.removeValue(forKey: peripheralId) {
-                    svc.close()
-                }
-                initializedCBPeripherals.remove(peripheralId)
-            }
 
             updateStatus()
             refreshMicMuteState()
@@ -990,7 +1011,20 @@ final class DeviceManager {
     /// HID++ is NOT accessible via BLE on macOS (kernel locks HOGP). This reads standard
     /// GATT services only: Battery Service (0x180F) and Device Information (0x180A).
     private func initializeBLEDeviceViaCB(peripheral: CBPeripheral, name: String) async {
-        let peripheralId = peripheral.identifier
+        await initializeBLEDeviceViaCB(
+            peripheralId: peripheral.identifier,
+            name: name,
+            makeInfoSession: {
+                BLEInfoService(peripheral: peripheral, name: name)
+            }
+        )
+    }
+
+    func initializeBLEDeviceViaCB(
+        peripheralId: UUID,
+        name: String,
+        makeInfoSession: @escaping () -> any BLEInfoSession
+    ) async {
         let generation = discoveryGeneration
 
         // Guards
@@ -1009,9 +1043,14 @@ final class DeviceManager {
             }
             guard generation == discoveryGeneration else { return }
         }
-        // Dedup: skip if already initialized via IOKit BLE (full HID++)
-        if devices.contains(where: { $0.name == name }) {
-            debugLog("[DeviceManager] CB skip \(name) — already initialized via IOKit (full HID++)")
+        // Dedup: skip if already initialized via IOKit BLE (full HID++).
+        // GAP names can carry extra marketing tokens ("MX Vertical" vs
+        // "MX Vertical Advanced Ergonomic Mouse"), so compare via matcher.
+        if let existing = activeHIDDevice(matchingName: name) {
+            debugLog("[DeviceManager] CB skip \(name) — matches active device \(existing.name)")
+            MXLog.discovery.info(
+                "[Discovery] cb.dedup.skip cb=\(name, privacy: .public) existing=\(existing.name, privacy: .public)"
+            )
             return
         }
 
@@ -1029,7 +1068,7 @@ final class DeviceManager {
         debugLog("[DeviceManager] CB: reading battery + info for \(name) via GATT...")
         statusMessage = "Reading \(name) via BLE..."
 
-        let infoService = BLEInfoService(peripheral: peripheral, name: name)
+        let infoService = makeInfoSession()
 
         do {
             let info = try await infoService.open()
@@ -1050,6 +1089,15 @@ final class DeviceManager {
                     infoService.close()
                     return
                 }
+            }
+
+            if let existing = activeHIDDevice(matchingBLE: info) {
+                debugLog("[DeviceManager] CB skip \(info.name) — matches active device \(existing.name) (post-read dedup)")
+                MXLog.discovery.info(
+                    "[Discovery] cb.dedup.skip cb=\(info.name, privacy: .public) model=\(info.modelNumber ?? "?", privacy: .public) existing=\(existing.name, privacy: .public) stage=post-read"
+                )
+                infoService.close()
+                return
             }
 
             // Also check if already in BLE device list
@@ -1268,6 +1316,7 @@ final class DeviceManager {
 
         debugLog("[DeviceManager] BLE reconnected for \(device.name) — reloading capabilities")
         MXLog.discovery.info("[DeviceManager] BLE device \(device.name, privacy: .public) reconnected — reloading capabilities")
+        purgeCoreBluetoothDuplicates(matching: device.name)
 
         healthMonitor.reconnect(deviceID: device.id)
     }
@@ -1281,7 +1330,11 @@ final class DeviceManager {
     /// may proceed (device dead on USB, or no USB entry exists), false when
     /// the device is genuinely dual-connected and USB keeps preference.
     func evictStaleUSBDeviceIfDead(name: String) async -> Bool {
-        guard let stale = devices.first(where: { $0.name == name && deviceTransportType[$0.id] == .usb }) else {
+        guard let stale = devices.first(where: {
+            $0.isSessionActive
+                && deviceTransportType[$0.id] == .usb
+                && BLEDeviceMatcher.matches($0.name, name)
+        }) else {
             return true
         }
         let pingAlive = await pingDevice(stale)
@@ -1323,23 +1376,37 @@ final class DeviceManager {
         }
     }
 
-    private func removeDuplicateBLEDevice(name: String) {
+    func removeDuplicateBLEDevice(name: String) {
         // Remove from IOKit BLE devices
-        if let bleDevice = devices.first(where: {
-            $0.name == name && deviceTransportType[$0.id] == .ble
-        }) {
-            debugLog("[DeviceManager] Removing BLE (IOKit) duplicate: \(name) (USB preferred)")
+        let bleDuplicates = devices.filter {
+            $0.isSessionActive
+                && deviceTransportType[$0.id] == .ble
+                && BLEDeviceMatcher.matches($0.name, name)
+        }
+        for bleDevice in bleDuplicates {
+            debugLog("[DeviceManager] Removing BLE (IOKit) duplicate: \(bleDevice.name) matched \(name) (USB preferred)")
+            MXLog.discovery.info(
+                "[Discovery] dedup.hid.remove hid=\(bleDevice.name, privacy: .public) candidate=\(name, privacy: .public) uid=\(String((self.deviceIdToUID[bleDevice.id] ?? "").suffix(8)), privacy: .public)"
+            )
             if let uid = deviceIdToUID[bleDevice.id] {
                 transport?.cancelWaiters(targetDeviceUID: uid, deviceIndex: nil)
             }
             removeTrackedDevice(id: bleDevice.id)
         }
 
-        // Remove from CoreBluetooth BLE devices
-        if let idx = bleDevices.firstIndex(where: { $0.name == name }) {
-            let peripheralId = bleDevices[idx].peripheralId
-            debugLog("[DeviceManager] Removing BLE (CB) duplicate: \(name) (USB preferred)")
-            bleDevices.remove(at: idx)
+        purgeCoreBluetoothDuplicates(matching: name)
+    }
+
+    private func purgeCoreBluetoothDuplicates(matching name: String) {
+        while let idx = bleDevices.firstIndex(where: {
+            BLEDeviceMatcher.matches(hidName: name, bleInfo: $0)
+        }) {
+            let info = bleDevices.remove(at: idx)
+            let peripheralId = info.peripheralId
+            debugLog("[DeviceManager] Removing BLE (CB) duplicate: \(info.name) matched \(name) — HID++ preferred")
+            MXLog.discovery.info(
+                "[Discovery] dedup.cb.remove hid=\(name, privacy: .public) cb=\(info.name, privacy: .public) model=\(info.modelNumber ?? "?", privacy: .public) peripheral=\(String(peripheralId.uuidString.suffix(8)), privacy: .public)"
+            )
             if let svc = bleInfoServices.removeValue(forKey: peripheralId) {
                 svc.close()
             }

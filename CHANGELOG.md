@@ -2,6 +2,17 @@
 
 All notable changes to MXControl. Format follows Keep a Changelog.
 
+## [0.5.1] - 2026-12-30
+
+### Fixed
+
+- Bluetooth-only Logitech devices no longer appear twice when CoreBluetooth
+  reports a longer GAP or GATT name than HID++ (for example, "MX Vertical"
+  and "MX Vertical Advanced Ergonomic Mouse"). Duplicate CoreBluetooth entries
+  are skipped or removed, including after reconnect.
+- Timing-sensitive tests use isolated settings scopes and a wider scan display
+  window, so CI passes under scheduling delays.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

@@ -385,6 +385,14 @@ final class DeviceLifecycleHost {
             start()
             fake.emitBLEDeviceMatched()
             pumpUntilIdle(300)
+        case "bleMatchWithCBDuplicate":
+            start()
+            harness.injectCoreBluetoothDevice(
+                name: "MX Master 3S Advanced Ergonomic Mouse",
+                modelNumber: "MX Master 3S"
+            )
+            fake.emitBLEDeviceMatched()
+            pumpUntilIdle(300)
         case "wait":
             pump(180)
         case "removeReceiver":
@@ -640,6 +648,23 @@ final class DeviceLifecycleHost {
         case "hostSwitchToUSB":
             try assert(devices.count == 1, "switch-usb-one-device", "\(devices.count)")
             try assert(devices.first?.transport == "usb", "switch-usb-transport")
+        case "bleMatchWithCBDuplicate":
+            let matchingMice = devices.filter { $0.name == "MX Master 3S" }
+            try assert(
+                matchingMice.count == 1,
+                "ble-cb-dedup-one-device",
+                "\(devices.map(\.name))"
+            )
+            try assert(
+                !devices.contains { $0.name.contains("Advanced Ergonomic") },
+                "ble-cb-dedup-hid-name",
+                "\(devices.map(\.name))"
+            )
+            try assert(
+                harness.coreBluetoothDeviceNames.isEmpty,
+                "ble-cb-dedup-purges-ghost",
+                "\(harness.coreBluetoothDeviceNames)"
+            )
         case "bleLostReprobe":
             try assert(devices.count == 1, "lost-reprobe-one-device", "\(devices.count)")
             try assert(devices.first?.transport == "usb", "lost-reprobe-usb")
@@ -704,7 +729,7 @@ struct DeviceLifecycleTest: TearTest {
     typealias Action = LifecycleAction
 
     private static let actions = [
-        "receiverMatch", "bleMatch", "wait", "rescan",
+        "receiverMatch", "bleMatch", "bleMatchWithCBDuplicate", "wait", "rescan",
         "slowProbeRescan", "hostSwitchToBLE", "hostSwitchToUSB",
         "bleLostReprobe", "bleReconnectReload", "removeReceiver",
         "discoverBoth", "doubleReceiverMatch", "stopDuringProbe",

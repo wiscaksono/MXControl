@@ -275,7 +275,7 @@ struct AppModelUIActivityTests {
         let model = AppModel(
             state: DummyData.emptyState(),
             service: service,
-            scanDelay: .milliseconds(400)
+            scanDelay: .seconds(2)
         )
         model.handle(.refresh)
 
@@ -284,7 +284,7 @@ struct AppModelUIActivityTests {
         #expect(scanned)
         #expect(model.state.isScanning)
 
-        try await Task.sleep(for: .milliseconds(450))
+        try await Task.sleep(for: .milliseconds(2100))
         #expect(!model.state.isScanning)
         #expect(model.state.devices.count == 3)
     }

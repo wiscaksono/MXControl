@@ -44,6 +44,7 @@ public final class DeviceLifecycleHarness {
     public var isScanning: Bool { manager.isScanning }
     public var hasTransport: Bool { manager.hasActiveTransport }
     public var totalDeviceCount: Int { manager.devices.count }
+    public var coreBluetoothDeviceNames: [String] { manager.bleDevices.map(\.name) }
     public var statusMessage: String { manager.statusMessage }
 
     public var devices: [DeviceLifecycleDevice] {
@@ -73,5 +74,19 @@ public final class DeviceLifecycleHarness {
 
     public func refreshBatteries() async {
         await manager.refreshAllBatteriesOnce()
+    }
+
+    public func injectCoreBluetoothDevice(
+        name: String,
+        modelNumber: String? = nil,
+        peripheralId: UUID = UUID()
+    ) {
+        manager.bleDevices.append(
+            BLEPeripheralInfo(
+                name: name,
+                peripheralId: peripheralId,
+                modelNumber: modelNumber
+            )
+        )
     }
 }

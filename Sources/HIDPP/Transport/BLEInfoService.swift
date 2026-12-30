@@ -15,6 +15,24 @@ public struct BLEPeripheralInfo: Sendable {
     public var firmwareRevision: String?
     public var serialNumber: String?
 
+    public init(
+        name: String,
+        peripheralId: UUID,
+        batteryLevel: Int? = nil,
+        manufacturer: String? = nil,
+        modelNumber: String? = nil,
+        firmwareRevision: String? = nil,
+        serialNumber: String? = nil
+    ) {
+        self.name = name
+        self.peripheralId = peripheralId
+        self.batteryLevel = batteryLevel
+        self.manufacturer = manufacturer
+        self.modelNumber = modelNumber
+        self.firmwareRevision = firmwareRevision
+        self.serialNumber = serialNumber
+    }
+
     /// Guess device type from name
     public var deviceType: DeviceType {
         let lower = name.lowercased()

@@ -9,7 +9,10 @@ import Testing
 struct CapabilityHandlersTests {
 
     @Test func smartShiftToggleKeepsAutoDisengage() async throws {
-        let fixture = DeviceFixture.make(descriptor: DeviceDescriptors.mxMaster3S)
+        let fixture = DeviceFixture.make(
+            descriptor: DeviceDescriptors.mxMaster3S,
+            deviceIndex: 0x08
+        )
         let device = fixture.device
         let transport = fixture.transport
 
@@ -48,7 +51,10 @@ struct CapabilityHandlersTests {
     }
 
     @Test func hiResLoadPreservesFirmwareBytesOnReconnect() async throws {
-        let fixture = DeviceFixture.make(descriptor: DeviceDescriptors.mxMaster3S)
+        let fixture = DeviceFixture.make(
+            descriptor: DeviceDescriptors.mxMaster3S,
+            deviceIndex: 0x09
+        )
         let device = fixture.device
         let transport = fixture.transport
 
@@ -81,7 +87,10 @@ struct CapabilityHandlersTests {
     }
 
     @Test func smartShiftWriteUsesCachedThresholdWhenDisabling() async throws {
-        let fixture = DeviceFixture.make(descriptor: DeviceDescriptors.mxMaster3S)
+        let fixture = DeviceFixture.make(
+            descriptor: DeviceDescriptors.mxMaster3S,
+            deviceIndex: 0x0A
+        )
         let device = fixture.device
         let transport = fixture.transport
 

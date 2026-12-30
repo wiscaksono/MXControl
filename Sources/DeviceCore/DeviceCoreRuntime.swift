@@ -11,9 +11,15 @@ import IOKit.hid
 public final class DeviceCoreRuntime {
     public static let shared = DeviceCoreRuntime()
 
-    private let manager = DeviceManager()
+    private let manager: DeviceManager
 
-    public init() {}
+    public init() {
+        manager = DeviceManager()
+    }
+
+    init(manager: DeviceManager) {
+        self.manager = manager
+    }
 
     /// Process-level services that should run for the app's whole lifetime.
     /// Permission prompts are deliberately not requested here; onboarding owns
@@ -147,8 +153,16 @@ public final class DeviceCoreRuntime {
 
         // CoreBluetooth sees devices whose HID++ interface cannot be opened
         // (kIOReturnExclusiveAccess on macOS 15+). List them read-only instead
-        // of showing an empty popover.
-        for info in manager.bleDevices where !summaries.contains(where: { $0.name == info.name }) {
+        // of showing an empty popover. Hide a CB entry when HID++ already
+        // tracks the same device under a shorter or longer marketing name.
+        let hidNames = summaries.map(\.name)
+        for info in manager.bleDevices {
+            if hidNames.contains(where: { BLEDeviceMatcher.matches(hidName: $0, bleInfo: info) }) {
+                continue
+            }
+            if summaries.contains(where: { $0.name == info.name }) {
+                continue
+            }
             let summary = summary(for: info)
             summaries.append(summary)
             details[summary.id] = detail(for: info, summary: summary)

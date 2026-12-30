@@ -12,6 +12,7 @@
 
 ```sh
 make verify      # build + tests + self-check + snapshots + lint; the gate
+make model-test  # tear model tests (AppModel + device health); needs the tear CLI
 make status      # headless permission/onboarding/settings JSON
 make build
 make test

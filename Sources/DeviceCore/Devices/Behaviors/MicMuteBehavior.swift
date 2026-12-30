@@ -45,7 +45,7 @@ final class MicMuteBehavior: DeviceBehavior {
     func setupDivert() async {
         guard let spec = device.descriptor.micMute else { return }
         guard device.hasFeature(SpecialKeysFeature.featureId) else {
-            logger.info("[MicMuteBehavior] No 0x1B04 feature — mic mute via F9KeyMonitor fallback")
+            MXLog.audio.info("[MicMuteBehavior] No 0x1B04 feature — mic mute via F9KeyMonitor fallback")
             return
         }
 
@@ -65,18 +65,18 @@ final class MicMuteBehavior: DeviceBehavior {
             for control in controls {
                 debugLog("[MicMuteBehavior] Control CID=\(String(format: "0x%04X", control.controlId)) TID=\(String(format: "0x%04X", control.taskId)) flags=0x\(String(format: "%04X", control.flags.rawValue)) pos=\(control.position) group=\(control.group)")
             }
-            logger.info("[MicMuteBehavior] Enumerated \(controls.count) controls via 0x1B04")
+            MXLog.audio.info("[MicMuteBehavior] Enumerated \(controls.count) controls via 0x1B04")
 
             if let cid = Self.matchCID(in: controls, spec: spec) {
                 try await divert(cid: cid, featureIndex: idx)
             } else {
-                logger.info("[MicMuteBehavior] Mic-mute CID not identified — using F9KeyMonitor fallback")
+                MXLog.audio.info("[MicMuteBehavior] Mic-mute CID not identified — using F9KeyMonitor fallback")
                 NotificationCenter.default.post(name: .micMuteConfigChanged, object: nil)
             }
         } catch {
             device.loadErrors.append("MicMute: \(error.localizedDescription)")
             debugLog("[MicMuteBehavior] Setup failed: \(error)")
-            logger.warning("[MicMuteBehavior] Mic mute setup failed: \(error.localizedDescription, privacy: .public)")
+            MXLog.audio.warning("[MicMuteBehavior] Mic mute setup failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -104,7 +104,7 @@ final class MicMuteBehavior: DeviceBehavior {
         )
         micCID = cid
         divertActive = true
-        logger.info("[MicMuteBehavior] Mic-mute CID 0x\(String(format: "%04X", cid), privacy: .public) diverted")
+        MXLog.audio.info("[MicMuteBehavior] Mic-mute CID 0x\(String(format: "%04X", cid), privacy: .public) diverted")
         NotificationCenter.default.post(name: .micMuteConfigChanged, object: nil)
     }
 
@@ -177,14 +177,14 @@ final class MicMuteBehavior: DeviceBehavior {
         guard let cid = micCID, let idx = device.specialKeysFeatureIndex else { return }
         do {
             try await divert(cid: cid, featureIndex: idx)
-            logger.info("[MicMuteBehavior] Divert re-armed after BLE reconnection")
+            MXLog.audio.info("[MicMuteBehavior] Divert re-armed after BLE reconnection")
         } catch {
             // Divert lost and re-arm failed: mark inactive so the F9 fallback
             // tap takes over instead of leaving F9 dead.
             divertActive = false
             NotificationCenter.default.post(name: .micMuteConfigChanged, object: nil)
             debugLog("[MicMuteBehavior] Rearm failed: \(error)")
-            logger.warning("[MicMuteBehavior] Failed to re-arm divert: \(error.localizedDescription, privacy: .public)")
+            MXLog.audio.warning("[MicMuteBehavior] Failed to re-arm divert: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

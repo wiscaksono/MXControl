@@ -15,3 +15,7 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+      - name: Install tear CLI
+        run: npm install -g @anomaly/tear@0.4.0
+      - name: Model tests
+        run: make model-test

@@ -63,7 +63,10 @@ public enum DeviceNameFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 
     // MARK: - Function 1: GetName
@@ -104,7 +107,10 @@ public enum DeviceNameFeature {
             softwareId: 0x01
         )
 
-        return DeviceKind(rawValue: response.params[0]) ?? .unknown
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return DeviceKind(rawValue: value) ?? .unknown
     }
 
     // MARK: - Convenience: Full Name

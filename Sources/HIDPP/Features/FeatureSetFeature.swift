@@ -20,7 +20,10 @@ public enum FeatureSetFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 
     // MARK: - Function 1: GetFeatureId
@@ -40,6 +43,9 @@ public enum FeatureSetFeature {
             params: [index]
         )
 
+        guard response.params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         let featureId = (UInt16(response.params[0]) << 8) | UInt16(response.params[1])
         let type = response.params.count > 2 ? response.params[2] : 0
 
@@ -52,6 +58,12 @@ public enum FeatureSetFeature {
         public let featureId: UInt16
         public let index: UInt8
         let type: UInt8    // 0=normal, bit0=software, bit1=hidden, bit2=obsolete
+
+        public init(featureId: UInt16, index: UInt8, type: UInt8 = 0) {
+            self.featureId = featureId
+            self.index = index
+            self.type = type
+        }
 
         public var isHidden: Bool { (type & 0x02) != 0 }
         public var isObsolete: Bool { (type & 0x04) != 0 }

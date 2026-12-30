@@ -27,59 +27,30 @@ final class ScrollSmoother: @unchecked Sendable {
 
     // MARK: - Configuration (lock-protected)
 
-    private var _speedMultiplier: Double = 1.0
+    /// Smoothing state lives in a pure struct so frame math is testable.
+    private var core = ScrollSmootherCore()
+
     var speedMultiplier: Double {
-        get { withLock { _speedMultiplier } }
-        set { withLock { _speedMultiplier = newValue } }
+        get { withLock { core.speedMultiplier } }
+        set { withLock { core.speedMultiplier = newValue } }
     }
 
-    /// Momentum decay factor applied each frame after input stops.
-    /// Higher = longer coast (0.80 = short, 0.98 = long trackpad-like glide).
-    private var _momentumDecay: Double = 0.92
     var momentumDecay: Double {
-        get { withLock { _momentumDecay } }
-        set { withLock { _momentumDecay = newValue } }
+        get { withLock { core.momentumDecay } }
+        set { withLock { core.momentumDecay = newValue } }
     }
 
-    /// Thumb wheel (side scroll) speed multiplier. Applied to horizontal deltas
-    /// independently from the main scroll speed so the user can tune side scroll feel.
-    /// Default 1.0, range 0.5–5.0.
-    private var _thumbSpeedMultiplier: Double = 1.0
     var thumbSpeedMultiplier: Double {
-        get { withLock { _thumbSpeedMultiplier } }
-        set { withLock { _thumbSpeedMultiplier = newValue } }
+        get { withLock { core.thumbSpeedMultiplier } }
+        set { withLock { core.thumbSpeedMultiplier = newValue } }
     }
 
-    /// Scroll wheel mode — affects smoothness and momentum behavior.
-    /// Ratchet = snappier response; free-spin = glidier, longer coast.
-    /// Set by MouseDevice when SmartShift wheel mode changes.
-    private var _wheelMode: ScrollWheelMode = .ratchet
     var wheelMode: ScrollWheelMode {
-        get { withLock { _wheelMode } }
-        set { withLock { _wheelMode = newValue } }
+        get { withLock { core.wheelMode } }
+        set { withLock { core.wheelMode = newValue } }
     }
-
-    // MARK: - Internal State (lock-protected)
 
     private let lock = OSAllocatedUnfairLock()
-
-    /// Remaining scroll distance to animate (target delta, decays to 0).
-    private var remainY: Double = 0
-    private var remainX: Double = 0
-
-    /// Sub-pixel accumulator: carries fractional pixels lost to integer rounding.
-    /// Without this, slow scrolling loses pixels every frame and feels janky.
-    private var subPixelY: Double = 0
-    private var subPixelX: Double = 0
-
-    /// Frames since last real input on each axis — detects end of gesture per axis.
-    /// Separating counters prevents fast vertical HID++ streams from masking
-    /// sparse horizontal thumb wheel input.
-    private var framesSinceInputY: Int = 0
-    private var framesSinceInputX: Int = 0
-
-    /// Whether we have residual scroll to animate.
-    private var isAnimating: Bool = false
 
     // MARK: - Timer
 
@@ -107,32 +78,6 @@ final class ScrollSmoother: @unchecked Sendable {
     /// CGEventSource per frame caused gradual memory growth as kernel cleanup lagged
     /// behind allocation rate.
     private var eventSource: CGEventSource?
-
-    // MARK: - Constants
-
-    /// Stop animating when remaining distance is below this (pixels).
-    private static let deadZone: Double = 0.1
-
-    /// Stop animating during momentum when remaining distance is below this (pixels).
-    /// Higher than deadZone to eliminate sub-pixel oscillation (0-1-0-1 jitter) in
-    /// the animation tail. The ~2px discarded at the end is imperceptible.
-    private static let momentumDeadZone: Double = 2.0
-
-    /// Smoothness factor for horizontal (thumb wheel) scroll — much lower than
-    /// vertical because thumb wheel events arrive at ~20-50Hz (vs. ~1000Hz HID++).
-    /// Lower smoothness = each burst lasts more frames = bridges gaps between
-    /// sparse events. Tradeoff: feels heavier / more inertial.
-    /// Vertical: 0.16 (free-spin) / 0.22 (ratchet), Horizontal: 0.06
-    private let thumbSmoothness: Double = 0.06
-
-    /// Momentum decay for horizontal scroll — higher than vertical so the coast
-    /// tail persists longer and bridges the gap to the next thumb wheel event.
-    /// Vertical: 0.92 (ratchet) / 0.98 (free-spin), Horizontal: 0.99
-    private let thumbMomentumDecay: Double = 0.99
-
-    /// Frames without input before we let the animation coast to a stop.
-    /// Dynamically scaled based on refresh rate so the time window stays ~50ms.
-    private var inputStopFrames: Int = 6
 
     // MARK: - Lock Helper
 
@@ -181,10 +126,10 @@ final class ScrollSmoother: @unchecked Sendable {
 
         withLock {
             timerIntervalNs = interval
-            inputStopFrames = stopFrames
+            core.inputStopFrames = stopFrames
         }
 
-        logger.info("[ScrollSmoother] Display refresh rate: \(Int(refreshRate))Hz, timer interval: \(interval / 1_000_000)ms, stopFrames: \(stopFrames)")
+        MXLog.scroll.info("[ScrollSmoother] Display refresh rate: \(Int(refreshRate))Hz, timer interval: \(interval / 1_000_000)ms, stopFrames: \(stopFrames)")
     }
 
     /// Callback registered for display reconfiguration events.
@@ -233,6 +178,7 @@ final class ScrollSmoother: @unchecked Sendable {
     }
 
     func stop() {
+        MXLog.scroll.info("[Scroll] smoother.stop")
         // Unregister display reconfiguration callback
         CGDisplayRemoveReconfigurationCallback(
             Self.displayReconfigCallback,
@@ -245,13 +191,7 @@ final class ScrollSmoother: @unchecked Sendable {
         timerQueue.sync { eventSource = nil }
 
         withLock {
-            remainY = 0
-            remainX = 0
-            subPixelY = 0
-            subPixelX = 0
-            isAnimating = false
-            framesSinceInputY = 0
-            framesSinceInputX = 0
+            core.reset()
         }
 
         debugLog("[ScrollSmoother] Stopped")
@@ -319,38 +259,10 @@ final class ScrollSmoother: @unchecked Sendable {
 
     func accumulate(deltaY: Double, deltaX: Double) {
         lock.lock()
-
-        let scaledY = deltaY * _speedMultiplier
-        let scaledX = deltaX * _thumbSpeedMultiplier
-
-        // Direction change on Y — discard old residual for snappy reversal
-        if scaledY != 0 && remainY != 0 && (scaledY > 0) != (remainY > 0) {
-            remainY = scaledY
-            subPixelY = 0
-        } else {
-            remainY += scaledY
-        }
-
-        // Direction change on X
-        if scaledX != 0 && remainX != 0 && (scaledX > 0) != (remainX > 0) {
-            remainX = scaledX
-            subPixelX = 0
-        } else {
-            remainX += scaledX
-        }
-
-        // Per-axis input counters — only reset the axis that received data.
-        // This prevents fast vertical HID++ streams from keeping the horizontal
-        // counter alive when thumb wheel input is sparse.
-        if scaledY != 0 { framesSinceInputY = 0 }
-        if scaledX != 0 { framesSinceInputX = 0 }
-        isAnimating = true
-
+        core.accumulate(deltaY: deltaY, deltaX: deltaX)
         let needsTimer = !timerRunning
         lock.unlock()
 
-        // Start the timer outside the lock to avoid potential deadlock
-        // (startTimer touches DispatchSource which should not be called under os_unfair_lock)
         if needsTimer {
             startTimer()
         }
@@ -360,94 +272,23 @@ final class ScrollSmoother: @unchecked Sendable {
 
     private func processFrame() {
         lock.lock()
-
-        guard isAnimating else {
-            lock.unlock()
-            return
-        }
-
-        framesSinceInputY += 1
-        framesSinceInputX += 1
-        let inputStoppedY = framesSinceInputY > self.inputStopFrames
-        let inputStoppedX = framesSinceInputX > self.inputStopFrames
-
-        // Vertical smoothness & momentum — unchanged, wheel-mode-aware.
-        let smoothnessY: Double = _wheelMode == .freeSpin ? 0.16 : 0.22
-        let effectiveDecayY: Double = _wheelMode == .freeSpin
-            ? min(_momentumDecay + 0.06, 0.98)
-            : _momentumDecay
-
-        // Horizontal (thumb wheel) smoothness & momentum — much lower smoothness
-        // so each burst lasts more frames, bridging the gap between sparse events
-        // (thumb wheel: ~20-50Hz CGEvent vs. main wheel: ~1000Hz HID++).
-        // Tradeoff: thumb wheel feels heavier / more inertial, but eliminates jitter.
-        let smoothnessX = thumbSmoothness       // 0.06
-        let effectiveDecayX = thumbMomentumDecay // 0.99
-
-        // Per-axis momentum phase: after input stops, decay the buffer.
-        if inputStoppedY {
-            remainY *= effectiveDecayY
-        }
-        if inputStoppedX {
-            remainX *= effectiveDecayX
-        }
-
-        let absRemainY = abs(remainY)
-        let absRemainX = abs(remainX)
-
-        // Dead zone check — timer stops only when BOTH axes are dead
-        // AND BOTH axes have stopped receiving input.
-        let deadY = absRemainY < Self.momentumDeadZone && inputStoppedY
-        let deadX = absRemainX < Self.momentumDeadZone && inputStoppedX
-        if deadY { remainY = 0; subPixelY = 0 }
-        if deadX { remainX = 0; subPixelX = 0 }
-        if deadY && deadX {
-            isAnimating = false
+        let step = core.stepFrame()
+        if step.stopped {
             let source = takeTimerLocked()
             lock.unlock()
             source?.cancel()
             debugLog("[ScrollSmoother] Timer stopped (idle)")
             return
         }
-
-        // Input-phase dead zones (per-axis): zero out tiny residuals while still
-        // receiving input. This prevents the axis holding the timer alive with
-        // sub-pixel noise while the other axis is genuinely dormant.
-        if !inputStoppedY && absRemainY < Self.deadZone { remainY = 0; subPixelY = 0 }
-        if !inputStoppedX && absRemainX < Self.deadZone { remainX = 0; subPixelX = 0 }
-
-        // Adaptive smoothness: for small remaining distances, increase the lerp
-        // factor so each frame emits at least ~1px. Prevents many near-zero
-        // frames that cause visible stutter during slow scrolling.
-        let adaptiveY = absRemainY > 1.0 ? smoothnessY : max(smoothnessY, min(1.0, 1.0 / max(absRemainY, 0.01)))
-        let adaptiveX = absRemainX > 1.0 ? smoothnessX : max(smoothnessX, min(1.0, 1.0 / max(absRemainX, 0.01)))
-
-        // Exponential interpolation with per-axis smoothness
-        let frameY = remainY * adaptiveY
-        let frameX = remainX * adaptiveX
-
-        // Subtract what we're about to emit
-        remainY -= frameY
-        remainX -= frameX
-
-        // Sub-pixel accumulation: add fractional pixels to accumulator,
-        // only emit the integer part. Carry remainder to next frame.
-        subPixelY += frameY
-        subPixelX += frameX
-
-        let emitY = subPixelY.rounded()
-        let emitX = subPixelX.rounded()
-
-        subPixelY -= emitY
-        subPixelX -= emitX
-
         lock.unlock()
 
-        // Only post if we have at least 1 integer pixel to emit on either axis
-        if emitY == 0 && emitX == 0 { return }
-
-        // Post the scroll event directly from this thread
-        postScrollEvent(intY: Int32(emitY), intX: Int32(emitX), preciseY: frameY, preciseX: frameX)
+        if step.emitY == 0 && step.emitX == 0 { return }
+        postScrollEvent(
+            intY: Int32(step.emitY),
+            intX: Int32(step.emitX),
+            preciseY: step.preciseY,
+            preciseX: step.preciseX
+        )
     }
 
     // MARK: - Scroll Event Dispatch
@@ -457,7 +298,7 @@ final class ScrollSmoother: @unchecked Sendable {
         // (Mach ports, private event state tables) on every frame at 120Hz.
         if eventSource == nil {
             eventSource = CGEventSource(stateID: .privateState)
-            logger.info("[ScrollSmoother] CGEventSource created (cached, reused for all future frames)")
+            MXLog.scroll.info("[ScrollSmoother] CGEventSource created (cached, reused for all future frames)")
         }
         guard let source = eventSource else { return }
 

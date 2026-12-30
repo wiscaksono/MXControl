@@ -4,6 +4,9 @@ import PackageDescription
 let package = Package(
     name: "MenuBarApp",
     platforms: [.macOS(.v15)],
+    dependencies: [
+        .package(url: "https://github.com/anomalyco/tear", exact: "0.4.0"),
+    ],
     targets: [
         .target(
             name: "HIDPP",
@@ -40,8 +43,34 @@ let package = Package(
             dependencies: ["AppCore", "MenuBarUI"],
             swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
-        .testTarget(name: "AppCoreTests", dependencies: ["AppCore"]),
-        .testTarget(name: "HIDPPTests", dependencies: ["HIDPP"], path: "Tests/HIDPPTests"),
+        .executableTarget(
+            name: "ModelHost",
+            dependencies: [
+                "AppCore",
+                "AppRuntime",
+                "DeviceCore",
+                .product(name: "TearHost", package: "tear"),
+            ],
+            path: "Tests/ModelHost"
+        ),
+        .testTarget(
+            name: "AppCoreTests",
+            dependencies: [
+                "AppCore",
+                .product(name: "TearPBT", package: "tear"),
+                .product(name: "TearPBTSwiftTesting", package: "tear"),
+            ]
+        ),
+        .testTarget(
+            name: "HIDPPTests",
+            dependencies: [
+                "HIDPP",
+                .product(name: "TearPBT", package: "tear"),
+                .product(name: "TearPBTXCTest", package: "tear"),
+            ],
+            path: "Tests/HIDPPTests",
+            resources: [.copy("Fixtures")]
+        ),
         .testTarget(
             name: "AppRuntimeTests",
             dependencies: ["AppRuntime", "AppCore"],
@@ -49,7 +78,13 @@ let package = Package(
         ),
         .testTarget(
             name: "DeviceCoreTests",
-            dependencies: ["DeviceCore", "HIDPP", "AppCore"],
+            dependencies: [
+                "DeviceCore",
+                "HIDPP",
+                "AppCore",
+                .product(name: "TearPBT", package: "tear"),
+                .product(name: "TearPBTSwiftTesting", package: "tear"),
+            ],
             path: "Tests/DeviceCoreTests"
         ),
     ]

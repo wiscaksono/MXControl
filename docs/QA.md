@@ -15,9 +15,18 @@ everything else is covered by `make verify`.
 ## Devices
 
 - [ ] MX Master 3S appears with the right name, `Mouse · BLE` (or USB), battery.
-- [ ] MX Keys Mini appears with `Keyboard · USB`, charging state correct.
+- [ ] MX Keys Mini appears with the right name, `Keyboard · USB`, charging state correct.
 - [ ] Unplug the receiver: the USB rows disappear after the debounce.
 - [ ] Rescan shows "Scanning…" then restores the list.
+
+## Sleep and wake
+
+- [ ] USB receiver: leave the mouse idle until battery refresh times out in the log. Wake it and scroll without opening the app. Scroll is smooth again.
+- [ ] USB receiver: after the same sleep, wake it and press the thumb button first. Within about a second it opens Mission Control.
+- [ ] BLE: let the mouse sleep and reconnect. Scroll smoothing and the thumb button work without a manual refresh.
+- [ ] Mac sleep: wake the Mac and use the mouse without opening the popover. Scroll smoothing and the thumb button work.
+- [ ] Keyboard sleep: after wake, backlight, Fn inversion and F9 mic mute still work.
+- [ ] The log shows one `wake.reload.done` per wake, not repeated reloads.
 
 ## Settings that touch hardware
 

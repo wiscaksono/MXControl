@@ -101,6 +101,9 @@ public enum BatteryFeature {
             softwareId: 0x01
         )
 
+        guard response.params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         return Capabilities(
             supportedLevels: response.params[0],
             flags: response.params[1]

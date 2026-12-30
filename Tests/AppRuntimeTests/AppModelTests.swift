@@ -231,6 +231,63 @@ struct AppModelUIActivityTests {
         try await Task.sleep(for: .milliseconds(200))
         #expect(model.state.devices.count == 3)
     }
+
+    private actor FullRefreshService: DeviceService {
+        nonisolated func scan() async -> DeviceSnapshot {
+            DeviceSnapshot()
+        }
+
+        func refresh() async -> DeviceSnapshot? {
+            DeviceSnapshot(devices: DummyData.devices, details: DummyData.details)
+        }
+    }
+
+    @Test func deviceStateNotificationRefreshesWhileClosed() async throws {
+        let model = AppModel(
+            state: DummyData.emptyState(),
+            service: FullRefreshService(),
+            scanDelay: .zero
+        )
+        #expect(model.state.devices.isEmpty)
+
+        NotificationCenter.default.post(name: .deviceStateChanged, object: nil)
+        try await Task.sleep(for: .milliseconds(200))
+
+        #expect(model.state.devices.count == 3)
+        #expect(model.state.details.count == 2)
+    }
+
+    private actor ScanTimingService: DeviceService {
+        private var scanned = false
+
+        func scan() async -> DeviceSnapshot {
+            scanned = true
+            return DeviceSnapshot(devices: DummyData.devices, details: DummyData.details)
+        }
+
+        func didScan() -> Bool {
+            scanned
+        }
+    }
+
+    @Test func scanStartsWithoutWaitingForMinimumDelay() async throws {
+        let service = ScanTimingService()
+        let model = AppModel(
+            state: DummyData.emptyState(),
+            service: service,
+            scanDelay: .milliseconds(400)
+        )
+        model.handle(.refresh)
+
+        try await Task.sleep(for: .milliseconds(100))
+        let scanned = await service.didScan()
+        #expect(scanned)
+        #expect(model.state.isScanning)
+
+        try await Task.sleep(for: .milliseconds(450))
+        #expect(!model.state.isScanning)
+        #expect(model.state.devices.count == 3)
+    }
 }
 
 @MainActor

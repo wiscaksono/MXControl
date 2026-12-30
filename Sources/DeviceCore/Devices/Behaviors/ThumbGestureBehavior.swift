@@ -53,11 +53,11 @@ final class ThumbGestureBehavior: DeviceBehavior {
 
     private func divertThumb(spec: ThumbGestureSpec, controls: [SpecialKeysFeature.ControlInfo], featureIndex: UInt8) async {
         guard let thumbButton = controls.first(where: { $0.controlId == spec.thumbCID }) else {
-            logger.info("[ThumbGestureBehavior] Thumb button CID 0x\(String(format: "%04X", spec.thumbCID), privacy: .public) not found in controls")
+            MXLog.input.info("[ThumbGestureBehavior] Thumb button CID 0x\(String(format: "%04X", spec.thumbCID), privacy: .public) not found in controls")
             return
         }
         guard thumbButton.isDivertable else {
-            logger.info("[ThumbGestureBehavior] Thumb button is not divertable")
+            MXLog.input.info("[ThumbGestureBehavior] Thumb button is not divertable")
             return
         }
 
@@ -73,9 +73,9 @@ final class ThumbGestureBehavior: DeviceBehavior {
                 rawXY: hasRawXY
             )
             syncEngine()
-            logger.info("[ThumbGestureBehavior] Thumb button diverted (rawXY=\(hasRawXY) persist=\(canPersist))")
+            MXLog.input.info("[ThumbGestureBehavior] Thumb button diverted (rawXY=\(hasRawXY) persist=\(canPersist))")
         } catch {
-            logger.error("[ThumbGestureBehavior] Failed to divert thumb button: \(error.localizedDescription)")
+            MXLog.input.error("[ThumbGestureBehavior] Failed to divert thumb button: \(error.localizedDescription)")
         }
     }
 
@@ -90,7 +90,7 @@ final class ThumbGestureBehavior: DeviceBehavior {
             return
         }
         guard button.isDivertable else {
-            logger.info("[ThumbGestureBehavior] \(label) button is not divertable")
+            MXLog.input.info("[ThumbGestureBehavior] \(label) button is not divertable")
             return
         }
 
@@ -111,7 +111,7 @@ final class ThumbGestureBehavior: DeviceBehavior {
             )
             debugLog("[ThumbGestureBehavior] \(label) button diverted")
         } catch {
-            logger.warning("[ThumbGestureBehavior] Failed to divert \(label) button: \(error.localizedDescription)")
+            MXLog.input.warning("[ThumbGestureBehavior] Failed to divert \(label) button: \(error.localizedDescription)")
         }
     }
 
@@ -180,10 +180,10 @@ final class ThumbGestureBehavior: DeviceBehavior {
             if device.gestureEngine == nil {
                 syncEngine()
             }
-            logger.info("[ThumbGestureBehavior] Divert re-armed after BLE reconnection")
+            MXLog.input.info("[ThumbGestureBehavior] Divert re-armed after BLE reconnection")
         } catch {
             debugLog("[ThumbGestureBehavior] Rearm failed: \(error)")
-            logger.warning("[ThumbGestureBehavior] Failed to re-arm divert: \(error.localizedDescription)")
+            MXLog.input.warning("[ThumbGestureBehavior] Failed to re-arm divert: \(error.localizedDescription)")
         }
     }
 }

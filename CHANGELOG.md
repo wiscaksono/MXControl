@@ -2,6 +2,31 @@
 
 All notable changes to MXControl. Format follows Keep a Changelog.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- Receiver connection notifications (HID++ 1.0) restore thumb-button divert,
+  hi-res scroll target, and SmartShift state after a host switch, with no
+  manual refresh.
+- Powered-off devices leave the list immediately from receiver link-down
+  events. The device object is retained briefly for a fast reconnect, then
+  cleaned up.
+- System wake triggers a forced rescan so devices recover after Mac sleep.
+- Tear model and property tests, `make model-test`, and CI coverage.
+
+### Fixed
+
+- Thumb button and smooth scrolling no longer stay broken after wireless sleep
+  or an Easy-Switch host change until a manual refresh.
+- Rejected setting edits roll back the optimistic UI value.
+- Edits made just before navigating away are no longer dropped by the
+  debounce.
+- Opening a device detail for a missing device no longer creates a dangling
+  route.
+- Quitting and SIGTERM no longer hang in AppKit's termination wait loop; scroll
+  cleanup finishes before exit.
+
 ## [0.4.3] - 2026-12-11
 
 ### Fixed

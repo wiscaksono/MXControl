@@ -3,20 +3,63 @@ import IOKit
 import IOKit.hid
 import os
 
-// MARK: - Response Waiter
+// MARK: - Async Send Gate
 
-/// A pending request waiting for a matching HID++ response.
-private struct ResponseWaiter: Sendable {
-    /// Unique identifier for precise removal on timeout/cancellation.
-    public let id: UUID
-    /// The IOKit device UID this waiter targets (for BLE disambiguation).
-    /// For USB receiver, all sub-devices share one UID. For BLE, each device has its own.
-    public let targetDeviceUID: String?
-    public let deviceIndex: UInt8
-    public let featureIndex: UInt8
-    public let functionId: UInt8
-    public let softwareId: UInt8
-    public let continuation: CheckedContinuation<HIDPPResponse, any Error>
+/// Serializes IOHIDDeviceSetReport without blocking cooperative threads or
+/// the stateQueue used for input-report parsing.
+private final class AsyncSendGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private let lock = NSLock()
+    private var busy = false
+    private var waiters: [Waiter] = []
+
+    func acquire() async throws {
+        let id = UUID()
+        let acquired: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                    return
+                }
+                if busy {
+                    waiters.append(Waiter(id: id, continuation: continuation))
+                    lock.unlock()
+                } else {
+                    busy = true
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                }
+            }
+        } onCancel: {
+            lock.lock()
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                lock.unlock()
+                waiter.continuation.resume(returning: false)
+            } else {
+                lock.unlock()
+            }
+        }
+        guard acquired else { throw CancellationError() }
+    }
+
+    func release() {
+        lock.lock()
+        if waiters.isEmpty {
+            busy = false
+            lock.unlock()
+        } else {
+            let next = waiters.removeFirst()
+            lock.unlock()
+            next.continuation.resume(returning: true)
+        }
+    }
 }
 
 // MARK: - IOKit Device Info
@@ -29,6 +72,22 @@ public struct IOKitDeviceInfo: Sendable {
     public let transport: TransportType  // .usb or .ble
     public let usagePage: Int
     public let usage: Int
+
+    public init(
+        uid: String,
+        pid: Int,
+        name: String,
+        transport: TransportType,
+        usagePage: Int,
+        usage: Int
+    ) {
+        self.uid = uid
+        self.pid = pid
+        self.name = name
+        self.transport = transport
+        self.usagePage = usagePage
+        self.usage = usage
+    }
 }
 
 // MARK: - IOKit Transport
@@ -58,7 +117,6 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
     public static let bleHidppUsagePage: Int = 0xFF43
     public static let bleHidppUsage: Int = 0x0202
 
-    private let softwareId: UInt8 = 0x01
     private let responseTimeout: TimeInterval = 3.0
 
     // MARK: - State
@@ -76,12 +134,16 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
     /// Queue protecting mutable state (waiters, device refs).
     private let stateQueue = DispatchQueue(label: "com.mxcontrol.usbtransport.state")
     private let stateQueueKey = DispatchSpecificKey<UInt8>()
+    /// Serializes IOHIDDeviceSetReport without blocking input-report parsing.
+    private let sendGate = AsyncSendGate()
 
-    /// Pending response waiters. Each waiter also tracks which device UID it targets.
-    private var waiters: [ResponseWaiter] = []
+    /// Pending response waiters keyed by device/feature/function/softwareId.
+    private var registry = RequestRegistry<CheckedContinuation<HIDPPResponse, any Error>>()
 
     /// Map from IOHIDDevice pointer (as Int) → UID, for routing input reports to the correct device.
     private var devicePtrToUID: [Int: String] = [:]
+
+
 
     // MARK: - Callbacks
 
@@ -129,6 +191,10 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
     /// Called when a BLE device is re-acquired after an IOKit re-enumeration cycle.
     /// DeviceManager should re-arm any volatile state (e.g., thumb button divert).
     public var onBLEDeviceReconnected: (@Sendable (String) -> Void)?
+
+    /// Called as soon as a BLE device disappears, before the removal debounce.
+    /// DeviceManager uses it to check whether the device switched to a receiver.
+    public var onBLEDeviceLost: (@Sendable (IOKitDeviceInfo) -> Void)?
 
     /// Debounce timers for device removal, keyed by UID.
     private var removalDebounceTasks: [String: DispatchWorkItem] = [:]
@@ -241,6 +307,10 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
     }
 
     public func close() {
+        let counts = stateQueue.sync { (openDevices.count, pendingBLEDevices.count) }
+        MXLog.transport.info(
+            "[Transport] close open=\(counts.0, privacy: .public) pendingBLE=\(counts.1, privacy: .public)"
+        )
         stateQueue.sync {
             for (_, device) in openDevices {
                 IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -262,10 +332,9 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
 
         // Cancel all pending waiters
         onStateQueue {
-            for waiter in waiters {
-                waiter.continuation.resume(throwing: HIDPPError.transportNotOpen)
+            for entry in registry.removeAll() {
+                entry.payload.resume(throwing: HIDPPError.transportNotOpen)
             }
-            waiters.removeAll()
         }
 
         // Debounce items are main-confined; cancel them where they run.
@@ -320,10 +389,18 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         params: [UInt8]
     ) async throws -> HIDPPResponse {
         let device = try stateQueue.sync { () throws -> IOHIDDevice in
-            if let uid = targetDeviceUID, let dev = openDevices[uid] {
+            if let uid = targetDeviceUID {
+                // A targeted request must never fall back to another device:
+                // a stale receiver sub-device or a pending BLE handle would
+                // silently send its request to an unrelated device.
+                guard let dev = openDevices[uid] else {
+                    MXLog.transport.warning(
+                        "[Transport] request.failed reason=deviceNotFound uid=\(String(uid.suffix(8)), privacy: .public) index=\(deviceIndex, privacy: .public) feature=\(String(format: "0x%02X", featureIndex), privacy: .public) function=\(functionId, privacy: .public)"
+                    )
+                    throw HIDPPError.deviceNotFound
+                }
                 return dev
             }
-            // Fallback: use first available device
             guard let dev = openDevices.values.first else {
                 throw HIDPPError.transportNotOpen
             }
@@ -332,70 +409,76 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
 
         // Check if target is a BLE device — BLE only supports ReportID 0x11 (long, 20 bytes)
         let isBLE = stateQueue.sync { deviceInfoMap[targetDeviceUID ?? ""]?.transport == .ble }
-
-        let bytes: [UInt8]
-        let reportId: ReportID
-
-        if isBLE {
-            // BLE: always use long report (0x11, 20 bytes) — the HID descriptor only has ReportID 0x11
-            reportId = .long
-            var longBytes = [UInt8](repeating: 0, count: ReportID.long.reportLength)
-            longBytes[0] = ReportID.long.rawValue
-            longBytes[1] = deviceIndex
-            longBytes[2] = featureIndex
-            longBytes[3] = (functionId << 4) | (softwareId & 0x0F)
-            for (i, byte) in params.prefix(ReportID.long.maxParams).enumerated() {
-                longBytes[4 + i] = byte
-            }
-            bytes = longBytes
-        } else {
-            // USB: auto-select report type based on param length
-            let request = HIDPPRequest(
-                deviceIndex: deviceIndex,
-                featureIndex: featureIndex,
-                functionId: functionId,
-                softwareId: softwareId,
-                params: params
-            )
-            bytes = request.serialize()
-            reportId = request.reportId
-        }
-
-        let outHex = bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
-        debugLog("[USBTransport] OUT (\(outHex)) -> \(targetDeviceUID ?? "any")")
-
-        // Set up response waiter before sending to avoid race.
-        // withTaskCancellationHandler ensures the waiter is cleaned up if the
-        // enclosing Task is cancelled (e.g., by sendWithTimeout's TaskGroup).
         let waiterID = UUID()
+
+        try await sendGate.acquire()
+        if Task.isCancelled {
+            sendGate.release()
+            throw CancellationError()
+        }
 
         let response: HIDPPResponse = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let waiter = ResponseWaiter(
-                    id: waiterID,
-                    targetDeviceUID: targetDeviceUID,
-                    deviceIndex: deviceIndex,
-                    featureIndex: featureIndex,
-                    functionId: functionId,
-                    softwareId: softwareId,
-                    continuation: continuation
-                )
+                // Allocate the softwareId, build the packet, and append the
+                // waiter in one stateQueue transaction so two concurrent
+                // requests can never reserve the same softwareId.
+                let prepared: (bytes: [UInt8], reportId: ReportID, softwareId: UInt8)? = stateQueue.sync {
+                    guard let key = registry.register(
+                        id: waiterID,
+                        targetDeviceUID: targetDeviceUID,
+                        deviceIndex: deviceIndex,
+                        featureIndex: featureIndex,
+                        functionId: functionId,
+                        payload: continuation
+                    ) else { return nil }
+                    let assigned = key.softwareId
 
-                stateQueue.sync {
-                    waiters.append(waiter)
+                    let bytes: [UInt8]
+                    let reportId: ReportID
+                    if isBLE {
+                        // BLE: always use long report (0x11, 20 bytes) — the HID descriptor only has ReportID 0x11
+                        reportId = .long
+                        var longBytes = [UInt8](repeating: 0, count: ReportID.long.reportLength)
+                        longBytes[0] = ReportID.long.rawValue
+                        longBytes[1] = deviceIndex
+                        longBytes[2] = featureIndex
+                        longBytes[3] = (functionId << 4) | (assigned & 0x0F)
+                        for (i, byte) in params.prefix(ReportID.long.maxParams).enumerated() {
+                            longBytes[4 + i] = byte
+                        }
+                        bytes = longBytes
+                    } else {
+                        // USB: auto-select report type based on param length
+                        let request = HIDPPRequest(
+                            deviceIndex: deviceIndex,
+                            featureIndex: featureIndex,
+                            functionId: functionId,
+                            softwareId: assigned,
+                            params: params
+                        )
+                        bytes = request.serialize()
+                        reportId = request.reportId
+                    }
+
+                    return (bytes, reportId, assigned)
                 }
+                guard let prepared else {
+                    sendGate.release()
+                    continuation.resume(throwing: HIDPPError.transportError("Too many concurrent HID++ requests"))
+                    return
+                }
+
+                let outHex = prepared.bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+                debugLog("[USBTransport] OUT (\(outHex)) -> \(targetDeviceUID ?? "any")")
 
                 // Guard against pre-cancelled task: onCancel may have already
                 // fired (before the waiter was added) and was a no-op. Clean up
                 // the orphaned waiter manually to prevent a continuation leak.
                 if Task.isCancelled {
                     let removed = self.stateQueue.sync { () -> Bool in
-                        if let idx = self.waiters.firstIndex(where: { $0.id == waiterID }) {
-                            self.waiters.remove(at: idx)
-                            return true
-                        }
-                        return false
+                        self.registry.remove(id: waiterID) != nil
                     }
+                    sendGate.release()
                     if removed {
                         continuation.resume(throwing: CancellationError())
                     }
@@ -404,32 +487,49 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
                     return
                 }
 
-                // Send the report
-                let data = Data(bytes)
-                let result = data.withUnsafeBytes { rawBuf -> IOReturn in
+                // A cancellation can race between the check above and the send;
+                // re-check that the waiter is still alive before writing.
+                let stillWaiting = self.stateQueue.sync {
+                    self.registry.entry(id: waiterID) != nil
+                }
+                if Task.isCancelled || !stillWaiting {
+                    let removed = self.stateQueue.sync { () -> Bool in
+                        self.registry.remove(id: waiterID) != nil
+                    }
+                    sendGate.release()
+                    if removed {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                    return
+                }
+
+                // Send the report. The async gate serializes SetReport without
+                // blocking cooperative threads or input-report parsing.
+                let data = Data(prepared.bytes)
+                let result: IOReturn = data.withUnsafeBytes { rawBuf -> IOReturn in
                     guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                         return kIOReturnBadArgument
                     }
                     return IOHIDDeviceSetReport(
                         device,
                         kIOHIDReportTypeOutput,
-                        CFIndex(reportId.rawValue),
+                        CFIndex(prepared.reportId.rawValue),
                         ptr,
                         data.count
                     )
                 }
+                sendGate.release()
 
                 if result != kIOReturnSuccess {
                     // Remove waiter and fail — but only if it hasn't been consumed by a response already
                     let removed = self.stateQueue.sync { () -> Bool in
-                        if let idx = self.waiters.firstIndex(where: { $0.id == waiterID }) {
-                            self.waiters.remove(at: idx)
-                            return true
-                        }
-                        return false
+                        self.registry.remove(id: waiterID) != nil
                     }
 
                     if removed {
+                        MXLog.transport.error(
+                            "[Transport] setReport.failed result=0x\(String(format: "%08X", result), privacy: .public) uid=\(targetDeviceUID ?? "any", privacy: .public) index=\(deviceIndex, privacy: .public) feature=\(String(format: "0x%02X", featureIndex), privacy: .public) function=\(functionId, privacy: .public) swId=\(prepared.softwareId, privacy: .public)"
+                        )
                         debugLog("[USBTransport] SetReport failed: 0x\(String(format: "%08X", result)) for uid=\(targetDeviceUID ?? "any")")
                         let error: HIDPPError
                         if result == IOReturn(bitPattern: 0xE000_02CD) || result == IOReturn(bitPattern: 0xE000_02E2) {
@@ -445,11 +545,23 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         } onCancel: {
             // Task was cancelled (typically by sendWithTimeout). Clean up the zombie waiter
             // to prevent it from stealing future responses with matching keys.
-            self.stateQueue.sync {
-                if let idx = self.waiters.firstIndex(where: { $0.id == waiterID }) {
-                    let waiter = self.waiters.remove(at: idx)
-                    waiter.continuation.resume(throwing: CancellationError())
+            let cancelled: RequestRegistry<CheckedContinuation<HIDPPResponse, any Error>>.Entry? =
+                self.stateQueue.sync {
+                    self.registry.remove(id: waiterID)
                 }
+            if let cancelled {
+                let key = cancelled.key
+                let isRootPing = key.featureIndex == 0x00 && key.functionId == 0x01
+                if isRootPing {
+                    MXLog.transport.debug(
+                        "[Transport] req.cancel uid=\(targetDeviceUID ?? "any", privacy: .public) index=\(deviceIndex, privacy: .public) reason=pingTimeout"
+                    )
+                } else {
+                    MXLog.transport.warning(
+                        "[Transport] req.cancel uid=\(targetDeviceUID ?? "any", privacy: .public) index=\(deviceIndex, privacy: .public) feature=\(String(format: "0x%02X", key.featureIndex), privacy: .public) function=\(key.functionId, privacy: .public) swId=\(key.softwareId, privacy: .public)"
+                    )
+                }
+                cancelled.payload.resume(throwing: CancellationError())
             }
         }
 
@@ -464,7 +576,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         softwareId: UInt8,
         params: [UInt8]
     ) async throws -> HIDPPResponse {
-        try await sendTo(
+        try await sendWithTimeout(
             targetDeviceUID: nil,
             deviceIndex: deviceIndex,
             featureIndex: featureIndex,
@@ -472,6 +584,70 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
             softwareId: softwareId,
             params: params
         )
+    }
+
+    /// Pick the next unused HID++ softwareId (1-15) for a device.
+    static func nextAvailableSoftwareId(used: Set<UInt8>, cursor: inout UInt8) -> UInt8? {
+        RequestRegistry<Never>.nextAvailableSoftwareId(used: used, cursor: &cursor)
+    }
+
+    /// Write a raw HID report to one open device. Used for HID++ 1.0 receiver
+    /// register writes, which carry no feature/softwareId header.
+    public func writeRawReport(targetDeviceUID: String, bytes: [UInt8]) async throws {
+        guard let reportID = bytes.first else {
+            throw HIDPPError.transportError("Empty raw report")
+        }
+        let device = try onStateQueue { () throws -> IOHIDDevice in
+            guard let dev = openDevices[targetDeviceUID] else {
+                throw HIDPPError.deviceNotFound
+            }
+            return dev
+        }
+        try await sendGate.acquire()
+        defer { sendGate.release() }
+        let data = Data(bytes)
+        let result: IOReturn = data.withUnsafeBytes { rawBuf -> IOReturn in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return kIOReturnBadArgument
+            }
+            return IOHIDDeviceSetReport(
+                device,
+                kIOHIDReportTypeOutput,
+                CFIndex(reportID),
+                ptr,
+                data.count
+            )
+        }
+        guard result == kIOReturnSuccess else {
+            throw HIDPPError.transportError(
+                String(format: "IOHIDDeviceSetReport raw failed: 0x%08X", result)
+            )
+        }
+    }
+
+    /// Whether the transport currently holds an open IOHIDDevice for a UID.
+    public func isOpen(uid: String) -> Bool {
+        stateQueue.sync { openDevices[uid] != nil }
+    }
+
+    /// Fail pending requests for a device that just left. Used when evicting a
+    /// stale receiver sub-device so its waiters cannot steal responses later.
+    public func cancelWaiters(targetDeviceUID: String, deviceIndex: UInt8? = nil) {
+        let cancelledCount = onStateQueue { () -> Int in
+            let cancelled = registry.cancel(
+                targetDeviceUID: targetDeviceUID,
+                deviceIndex: deviceIndex
+            )
+            for entry in cancelled {
+                entry.payload.resume(throwing: HIDPPError.deviceNotFound)
+            }
+            return cancelled.count
+        }
+        if cancelledCount > 0 {
+            MXLog.transport.info(
+                "[Transport] cancelWaiters uid=\(String(targetDeviceUID.suffix(8)), privacy: .public) index=\(deviceIndex.map(String.init) ?? "all", privacy: .public) count=\(cancelledCount, privacy: .public)"
+            )
+        }
     }
 
     // MARK: - IOKit Callbacks
@@ -584,7 +760,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         }
 
         debugLog("[USBTransport] Device opened: \(name) (PID: \(String(format: "0x%04X", pid))) uid=\(uid) type=\(interfaceType.rawValue) ptr=\(String(format: "0x%lX", devicePtr))")
-        logger.info("[USBTransport] Device matched: \(name, privacy: .public) (PID: \(String(format: "0x%04X", pid), privacy: .public)) [\(interfaceType.rawValue, privacy: .public)]")
+        MXLog.transport.info("[USBTransport] Device matched: \(name, privacy: .public) (PID: \(String(format: "0x%04X", pid), privacy: .public)) [\(interfaceType.rawValue, privacy: .public)]")
 
         // Fire callback only once per device UID (unless it was truly removed and came back)
         if !wasNotified {
@@ -657,6 +833,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
 
             // Cancel any existing debounce for this UID
             removalDebounceTasks[uid]?.cancel()
+            onBLEDeviceLost?(info)
 
             debugLog("[USBTransport] BLE device removed — debouncing \(bleRemovalDebounceDelay)s for uid=\(uid)")
             let debounceItem = DispatchWorkItem { [weak self] in
@@ -665,12 +842,11 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
 
                 // Now cancel any pending waiters for this device
                 self.stateQueue.sync {
-                    let indices = self.waiters.indices.reversed().filter {
-                        self.waiters[$0].targetDeviceUID == uid
-                    }
-                    for idx in indices {
-                        let waiter = self.waiters.remove(at: idx)
-                        waiter.continuation.resume(throwing: HIDPPError.deviceNotFound)
+                    let cancelled = self.registry.cancel(
+                        where: { $0.targetDeviceUID == uid }
+                    )
+                    for waiter in cancelled {
+                        waiter.payload.resume(throwing: HIDPPError.deviceNotFound)
                     }
                     self.notifiedDeviceUIDs.remove(uid)
                     self.deviceInfoMap.removeValue(forKey: uid)
@@ -690,12 +866,11 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
             }
 
             stateQueue.sync {
-                let waiterIndicesToRemove = waiters.indices.reversed().filter {
-                    waiters[$0].targetDeviceUID == uid || waiters[$0].targetDeviceUID == nil
-                }
-                for idx in waiterIndicesToRemove {
-                    let waiter = waiters.remove(at: idx)
-                    waiter.continuation.resume(throwing: HIDPPError.deviceNotFound)
+                let cancelled = registry.cancel(
+                    where: { $0.targetDeviceUID == uid || $0.targetDeviceUID == nil }
+                )
+                for waiter in cancelled {
+                    waiter.payload.resume(throwing: HIDPPError.deviceNotFound)
                 }
             }
 
@@ -756,54 +931,77 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         // For BLE devices, we also match on targetDeviceUID to prevent cross-talk between
         // two BLE devices that both use deviceIndex=0x01.
         stateQueue.sync {
-            debugLog("[USBTransport] WAITERS(\(waiters.count)): \(waiters.map { "uid=\($0.targetDeviceUID ?? "any") dev=\($0.deviceIndex) feat=\(String(format: "0x%02X", $0.featureIndex)) func=\($0.functionId) sw=\($0.softwareId)" }.joined(separator: ", "))")
-
-            /// Check if a waiter's targetDeviceUID matches the sender.
-            /// - USB waiters (targetDeviceUID is a USB receiver UID) match any report from that receiver.
-            /// - BLE waiters match only reports from their specific BLE device.
-            /// - If senderUID is unknown (shouldn't happen after pointer fix), fall back to deviceIndex-only matching.
-            func waiterMatchesSender(_ waiter: ResponseWaiter) -> Bool {
-                guard let senderUID else { return true }  // unknown sender — match any
-                guard let targetUID = waiter.targetDeviceUID else { return true }  // legacy — match any
-                return targetUID == senderUID
-            }
+            debugLog("[USBTransport] WAITERS(\(registry.count)): \(registry.keys.map { "uid=\($0.targetDeviceUID ?? "any") dev=\($0.deviceIndex) feat=\(String(format: "0x%02X", $0.featureIndex)) func=\($0.functionId) sw=\($0.softwareId)" }.joined(separator: ", "))")
 
             // Check for error responses (featureIndex 0xFF for HID++ 2.0, 0x8F for HID++ 1.0)
             if response.isAnyError {
-                if let errorFeatureIndex = response.errorFeatureIndex,
-                   let idx = waiters.firstIndex(where: {
-                       $0.deviceIndex == response.deviceIndex
-                           && $0.featureIndex == errorFeatureIndex
-                           && waiterMatchesSender($0)
-                   })
+                let errorFeatureIndex: UInt8?
+                let errorSoftwareId: UInt8?
+                let errorCodeValue: UInt8?
+                if response.isError {
+                    // HID++ 2.0 error payload layout:
+                    // [reportId, deviceIndex, 0xFF, requestedFeatureIndex,
+                    //  requestedFunctionId|softwareId, errorCode]
+                    errorFeatureIndex = packet.count > 3 ? packet[3] : response.errorFeatureIndex
+                    let funcAndSoftware: UInt8? = packet.count > 4 ? packet[4] : nil
+                    errorSoftwareId = funcAndSoftware.map { $0 & 0x0F }
+                    errorCodeValue = packet.count > 5 ? packet[5] : response.errorCode
+                } else {
+                    errorFeatureIndex = response.errorFeatureIndex
+                    errorSoftwareId = nil
+                    errorCodeValue = response.errorCode
+                }
+                if let errorFeatureIndex,
+                   let idx = registry.matchErrorIndex(
+                       deviceIndex: response.deviceIndex,
+                       featureIndex: errorFeatureIndex,
+                       softwareId: errorSoftwareId,
+                       senderUID: senderUID
+                   )
                 {
-                    let waiter = waiters.remove(at: idx)
-                    let errorCode = HIDPPErrorCode(rawValue: response.errorCode ?? 0) ?? .unknown
-                    debugLog("[USBTransport] ERROR MATCH -> waiter uid=\(waiter.targetDeviceUID ?? "any") dev=\(waiter.deviceIndex) feat=\(String(format: "0x%02X", waiter.featureIndex)) errFeat=\(String(format: "0x%02X", errorFeatureIndex)) errCode=\(errorCode.name)")
+                    let waiter = registry.remove(at: idx)
+                    let key = waiter.key
+                    let errorCode = HIDPPErrorCode(rawValue: errorCodeValue ?? 0) ?? .unknown
+                    debugLog("[USBTransport] ERROR MATCH -> waiter uid=\(key.targetDeviceUID ?? "any") dev=\(key.deviceIndex) feat=\(String(format: "0x%02X", key.featureIndex)) errFeat=\(String(format: "0x%02X", errorFeatureIndex)) errCode=\(errorCode.name)")
                     // Raw packet triage (release-visible): pins down whether the
                     // error belongs to this waiter or is misattributed.
                     // Error packets carry no user data (feature/function/code only).
                     let rawHex = packet.prefix(8).map { String(format: "%02X", $0) }.joined(separator: " ")
-                    logger.warning("[USBTransport] HID++ error: raw=[\(rawHex, privacy: .public)] req idx=0x\(String(format: "%02X", waiter.featureIndex), privacy: .public) fn=\(waiter.functionId, privacy: .public) code=\(errorCode.name, privacy: .public)")
-                    waiter.continuation.resume(throwing: HIDPPError.hidppError(
+                    MXLog.transport.warning(
+                        "[Transport] hidpp.error raw=[\(rawHex, privacy: .public)] index=\(key.deviceIndex, privacy: .public) feature=0x\(String(format: "%02X", key.featureIndex), privacy: .public) function=\(key.functionId, privacy: .public) swId=\(key.softwareId, privacy: .public) errorFeature=0x\(String(format: "%02X", errorFeatureIndex), privacy: .public) errorSw=\(errorSoftwareId.map(String.init) ?? "nil", privacy: .public) code=\(errorCode.name, privacy: .public)"
+                    )
+                    waiter.payload.resume(throwing: HIDPPError.hidppError(
                         code: errorCode,
                         featureIndex: errorFeatureIndex
                     ))
                     return
                 }
+
+                let rawHex = packet.prefix(8).map { String(format: "%02X", $0) }.joined(separator: " ")
+                let code = HIDPPErrorCode(rawValue: errorCodeValue ?? 0)?.name ?? "unknown"
+                if response.isError {
+                    MXLog.transport.warning(
+                        "[Transport] hidpp.error.unmatched raw=[\(rawHex, privacy: .public)] index=\(response.deviceIndex, privacy: .public) errorFeature=0x\(String(format: "%02X", errorFeatureIndex ?? 0), privacy: .public) errorSw=\(errorSoftwareId.map(String.init) ?? "nil", privacy: .public) code=\(code, privacy: .public) waiters=\(self.registry.count, privacy: .public)"
+                    )
+                } else {
+                    MXLog.transport.debug(
+                        "[Transport] hidpp10.error.unmatched raw=[\(rawHex, privacy: .public)] index=\(response.deviceIndex, privacy: .public) code=\(code, privacy: .public)"
+                    )
+                }
+                return
             }
 
             // Normal response matching — match by deviceIndex + featureIndex + functionId + softwareId + senderUID
-            if let idx = waiters.firstIndex(where: {
-                $0.deviceIndex == response.deviceIndex
-                    && $0.featureIndex == response.featureIndex
-                    && $0.functionId == response.functionId
-                    && $0.softwareId == response.softwareId
-                    && waiterMatchesSender($0)
-            }) {
-                let waiter = waiters.remove(at: idx)
-                debugLog("[USBTransport] MATCH -> waiter uid=\(waiter.targetDeviceUID ?? "any") dev=\(waiter.deviceIndex)")
-                waiter.continuation.resume(returning: response)
+            if let idx = registry.matchNormalIndex(
+                deviceIndex: response.deviceIndex,
+                featureIndex: response.featureIndex,
+                functionId: response.functionId,
+                softwareId: response.softwareId,
+                senderUID: senderUID
+            ) {
+                let waiter = registry.remove(at: idx)
+                debugLog("[USBTransport] MATCH -> waiter uid=\(waiter.key.targetDeviceUID ?? "any") dev=\(waiter.key.deviceIndex)")
+                waiter.payload.resume(returning: response)
             } else {
                 // Forward unmatched packets to notification handler.
                 // This callback fires on the main RunLoop (CFRunLoopGetMain),
@@ -845,7 +1043,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         }
 
         debugLog("[USBTransport] BLE device open failed (\(errorName)) for uid=\(uid) — registering for receive-only + retry")
-        logger.warning("[USBTransport] BLE device \(info.name, privacy: .public) open failed (\(errorName, privacy: .public)) — retrying in background")
+        MXLog.transport.warning("[USBTransport] BLE device \(info.name, privacy: .public) open failed (\(errorName, privacy: .public)) — retrying in background")
 
         stateQueue.sync {
             pendingBLEDevices[uid] = (device: device, info: info, retries: 0)
@@ -864,7 +1062,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         if openResult == kIOReturnSuccess {
             debugLog("[USBTransport] BLE retry: device opened successfully for uid=\(uid)!")
-            logger.info("[USBTransport] BLE device opened after retry for uid=\(uid)")
+            MXLog.transport.info("[USBTransport] BLE device opened after retry for uid=\(uid)")
 
             // Promote from pending to fully open
             let info = stateQueue.sync { () -> IOKitDeviceInfo? in
@@ -923,7 +1121,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
             let retryCount = entry.retries + 1
             if retryCount > self.bleRetryMaxAttempts {
                 debugLog("[USBTransport] BLE retry exhausted (\(self.bleRetryMaxAttempts) attempts) for uid=\(uid)")
-                logger.warning("[USBTransport] BLE device \(entry.info.name, privacy: .public) retry exhausted after \(self.bleRetryMaxAttempts) attempts")
+                MXLog.transport.warning("[USBTransport] BLE device \(entry.info.name, privacy: .public) retry exhausted after \(self.bleRetryMaxAttempts) attempts")
                 self.cancelBLERetryLocked(uid: uid)
                 return
             }
@@ -935,7 +1133,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
             let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
             if openResult == kIOReturnSuccess {
                 debugLog("[USBTransport] BLE retry SUCCESS on attempt \(retryCount) for uid=\(uid)!")
-                logger.info("[USBTransport] BLE device \(entry.info.name, privacy: .public) opened on retry attempt \(retryCount)")
+                MXLog.transport.info("[USBTransport] BLE device \(entry.info.name, privacy: .public) opened on retry attempt \(retryCount)")
 
                 // Promote from pending to fully open
                 let devicePtr = unsafeBitCast(device, to: Int.self)
@@ -1072,6 +1270,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
         deviceIndex: UInt8,
         featureIndex: UInt8,
         functionId: UInt8,
+        softwareId: UInt8 = 0x01,
         params: [UInt8] = [],
         timeout: TimeInterval? = nil
     ) async throws -> HIDPPResponse {
@@ -1084,7 +1283,7 @@ public final class USBTransport: HIDTransport, @unchecked Sendable {
                     deviceIndex: deviceIndex,
                     featureIndex: featureIndex,
                     functionId: functionId,
-                    softwareId: self.softwareId,
+                    softwareId: softwareId,
                     params: params
                 )
             }

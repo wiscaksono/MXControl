@@ -58,8 +58,11 @@ public enum FnInversionFeature {
             softwareId: 0x01
         )
 
+        guard let state = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
         return FnState(
-            fnInverted: (response.params[0] & 0x01) != 0,
+            fnInverted: (state & 0x01) != 0,
             defaultState: 0
         )
     }

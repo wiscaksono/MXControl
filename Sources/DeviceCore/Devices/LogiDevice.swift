@@ -116,6 +116,9 @@ class LogiDevice: Identifiable, @unchecked Sendable {
 
     var isInitialized: Bool = false
     var isFeaturesLoaded: Bool = false
+    /// False once DeviceManager removes/replaces this instance. Async loads
+    /// must check this before mutating global services or hardware targets.
+    var isSessionActive: Bool = true
     var initError: String?
     var loadErrors: [String] = []
 
@@ -232,8 +235,12 @@ class LogiDevice: Identifiable, @unchecked Sendable {
     /// Create states and load every declared capability.
     /// Each capability loads independently so a transient failure on one
     /// does not prevent others from loading.
-    func loadCapabilities() async {
-        CapabilityHandlers.createStates(for: descriptor.capabilities, on: self)
+    /// Pass `createStates: false` after `CapabilityHandlers.createStates`
+    /// already ran during early discovery publication.
+    func loadCapabilities(createStates: Bool = true) async {
+        if createStates {
+            CapabilityHandlers.createStates(for: descriptor.capabilities, on: self)
+        }
 
         // Scalar capabilities first (services sync from their values).
         // Capabilities whose feature the device does not report are skipped.
@@ -259,9 +266,9 @@ class LogiDevice: Identifiable, @unchecked Sendable {
 
         isFeaturesLoaded = true
         if loadErrors.isEmpty {
-            logger.info("[LogiDevice] All capabilities loaded for \(self.name, privacy: .public)")
+            MXLog.device.info("[LogiDevice] All capabilities loaded for \(self.name, privacy: .public)")
         } else {
-            logger.warning("[LogiDevice] Loaded with \(self.loadErrors.count) error(s) for \(self.name, privacy: .public): \(self.loadErrors.joined(separator: "; "), privacy: .public)")
+            MXLog.device.warning("[LogiDevice] Loaded with \(self.loadErrors.count) error(s) for \(self.name, privacy: .public): \(self.loadErrors.joined(separator: "; "), privacy: .public)")
         }
     }
 
@@ -332,13 +339,21 @@ class LogiDevice: Identifiable, @unchecked Sendable {
     // MARK: - Refresh Battery
 
     /// Refresh battery status only. Failures stay out of the load banner.
-    func refreshBattery() async {
-        guard hasFeature(BatteryFeature.featureId) else { return }
+    /// Returns false when the device did not answer.
+    @discardableResult
+    func refreshBattery() async -> Bool {
+        guard isSessionActive, hasFeature(BatteryFeature.featureId) else { return true }
         let errorCount = loadErrors.count
         await CapabilityHandlers.load(.battery, on: self)
         if loadErrors.count > errorCount {
+            let added = loadErrors.suffix(loadErrors.count - errorCount)
+            MXLog.device.warning(
+                "[Device] battery.refresh.failed scope=\(self.settingScope, privacy: .public) error=\(added.joined(separator: "; "), privacy: .public)"
+            )
             loadErrors.removeLast(loadErrors.count - errorCount)
+            return false
         }
+        return true
     }
 
     // MARK: - Helpers
@@ -350,18 +365,18 @@ class LogiDevice: Identifiable, @unchecked Sendable {
 
     /// Log a summary of the device for debugging.
     func printSummary() {
-        logger.info("========================================")
-        logger.info("Device: \(self.name, privacy: .public)")
-        logger.info("  Index: \(self.deviceIndex, privacy: .public)")
-        logger.info("  Type: \(self.deviceKind.description, privacy: .public)")
-        logger.info("  Protocol: \(self.protocolMajor, privacy: .public).\(self.protocolMinor, privacy: .public)")
-        logger.info("  Descriptor: \(self.descriptor.id, privacy: .public)")
-        logger.info("  Features (\(self.features.count, privacy: .public)):")
+        MXLog.device.info("========================================")
+        MXLog.device.info("Device: \(self.name, privacy: .public)")
+        MXLog.device.info("  Index: \(self.deviceIndex, privacy: .public)")
+        MXLog.device.info("  Type: \(self.deviceKind.description, privacy: .public)")
+        MXLog.device.info("  Protocol: \(self.protocolMajor, privacy: .public).\(self.protocolMinor, privacy: .public)")
+        MXLog.device.info("  Descriptor: \(self.descriptor.id, privacy: .public)")
+        MXLog.device.info("  Features (\(self.features.count, privacy: .public)):")
         for feature in features {
             let knownName = DeviceRegistry.featureName(for: feature.featureId)
             let hidden = feature.isHidden ? " [hidden]" : ""
-            logger.info("    [\(feature.index, privacy: .public)] \(String(format: "0x%04X", feature.featureId), privacy: .public)  \(knownName, privacy: .public)\(hidden, privacy: .public)")
+            MXLog.device.info("    [\(feature.index, privacy: .public)] \(String(format: "0x%04X", feature.featureId), privacy: .public)  \(knownName, privacy: .public)\(hidden, privacy: .public)")
         }
-        logger.info("========================================")
+        MXLog.device.info("========================================")
     }
 }

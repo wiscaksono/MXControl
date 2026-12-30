@@ -39,6 +39,9 @@ public enum RootFeature {
             ]
         )
 
+        guard response.params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         return FeatureInfo(
             index: response.params[0],
             type: response.params[1],
@@ -77,6 +80,9 @@ public enum RootFeature {
             params: [0x00, 0x00, pingData]
         )
 
+        guard response.params.count >= 3 else {
+            throw HIDPPError.invalidResponse
+        }
         return PingResult(
             protocolMajor: response.params[0],
             protocolMinor: response.params[1],
@@ -111,6 +117,9 @@ public enum RootFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 }

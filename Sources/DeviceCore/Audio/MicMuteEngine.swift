@@ -238,7 +238,7 @@ final class MicMuteEngine: @unchecked Sendable {
         lock.unlock()
 
         applyMuted(muted)
-        logger.info("[MicMute] \(muted ? "MUTED" : "UNMUTED", privacy: .public) via F9")
+        MXLog.audio.info("[MicMute] \(muted ? "MUTED" : "UNMUTED", privacy: .public) source=key")
         return muted
     }
 
@@ -261,6 +261,7 @@ final class MicMuteEngine: @unchecked Sendable {
         _isMuted = anyMuted
         lock.unlock()
         if changed {
+            MXLog.audio.info("[Audio] mic.sync muted=\(anyMuted, privacy: .public) source=hardware")
             NotificationCenter.default.post(name: .micMuteStateChanged, object: nil)
         }
         debugLog("[MicMute] Synced from hardware: muted=\(anyMuted)")
@@ -278,7 +279,7 @@ final class MicMuteEngine: @unchecked Sendable {
         lock.unlock()
 
         applyMuted(muted)
-        logger.info("[MicMute] \(muted ? "MUTED" : "UNMUTED", privacy: .public)")
+        MXLog.audio.info("[Audio] mic.set muted=\(muted, privacy: .public)")
     }
 
     // MARK: - Device Monitoring
@@ -286,6 +287,7 @@ final class MicMuteEngine: @unchecked Sendable {
     /// Best-effort cleanup on quit: never leave the system muted behind.
     /// Restores pre-mute hardware state, then stops watching devices.
     func restoreForTermination() {
+        MXLog.audio.info("[Audio] mic.restoreForTermination muted=\(self.isMuted, privacy: .public)")
         stopDeviceMonitoring()
         if isMuted {
             setMuted(false)
@@ -317,11 +319,12 @@ final class MicMuteEngine: @unchecked Sendable {
             context
         )
         if status != noErr {
-            logger.warning("[MicMute] Device listener install failed: \(status)")
+            MXLog.audio.warning("[MicMute] Device listener install failed: \(status)")
         }
         installDefaultInputListener()
         installInputDeviceListeners()
         syncFromHardware()
+        MXLog.audio.info("[Audio] mic.monitoring started")
     }
 
     /// Remove the device-list listener. Call on app termination.
@@ -449,6 +452,11 @@ final class MicMuteEngine: @unchecked Sendable {
 
         pruneStaleState(keeping: currentDevices)
 
+        if skippedCount > 0 {
+            MXLog.audio.warning(
+                "[Audio] mic.apply.partial muted=\(muted, privacy: .public) hardware=\(hardwareCount, privacy: .public) volume=\(volumeCount, privacy: .public) skipped=\(skippedCount, privacy: .public)"
+            )
+        }
         debugLog("[MicMute] applyMuted(\(muted)): hardware=\(hardwareCount) volume=\(volumeCount) skipped=\(skippedCount)")
     }
 

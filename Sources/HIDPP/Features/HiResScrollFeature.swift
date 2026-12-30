@@ -76,7 +76,10 @@ public enum HiResScrollFeature {
         )
 
         let params = response.params
-        let multiplier = Int(params[0])
+        guard let first = params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        let multiplier = Int(first)
         let flags = params.count > 1 ? params[1] : 0
 
         return WheelCapability(

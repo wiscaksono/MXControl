@@ -78,6 +78,9 @@ public enum ThumbWheelFeature {
         )
 
         let params = response.params
+        guard params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         let nativeRes = (Int(params[0]) << 8) | Int(params[1])
         let divertedRes = params.count > 3 ? (Int(params[2]) << 8) | Int(params[3]) : nativeRes
         let caps = params.count > 5 ? params[5] : 0

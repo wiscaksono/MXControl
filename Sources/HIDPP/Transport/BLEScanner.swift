@@ -105,7 +105,7 @@ extension BLEScanner: CBCentralManagerDelegate {
 
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         debugLog("[BLEScanner] Bluetooth state: \(central.state.debugDescription)")
-        logger.info("[BLEScanner] Bluetooth state: \(central.state.debugDescription, privacy: .public)")
+        MXLog.transport.info("[BLEScanner] Bluetooth state: \(central.state.debugDescription, privacy: .public)")
 
         switch central.state {
         case .poweredOn:
@@ -114,7 +114,7 @@ extension BLEScanner: CBCentralManagerDelegate {
             debugLog("[BLEScanner] Bluetooth is off")
         case .unauthorized:
             debugLog("[BLEScanner] Bluetooth unauthorized — check Privacy settings")
-            logger.error("[BLEScanner] Bluetooth access unauthorized")
+            MXLog.transport.error("[BLEScanner] Bluetooth access unauthorized")
         case .unsupported:
             debugLog("[BLEScanner] Bluetooth not supported on this device")
         default:

@@ -323,6 +323,9 @@ public enum BacklightFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 }

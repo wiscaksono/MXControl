@@ -129,6 +129,9 @@ public final class BLEInfoService: NSObject, CBPeripheralDelegate, @unchecked Se
 
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
         if let error {
+            MXLog.transport.warning(
+                "[BLEInfo] service.discovery.failed name=\(self.info.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+            )
             debugLog("[BLEInfo] Service discovery failed for \(info.name): \(error)")
             readyContinuation?.resume(throwing: HIDPPError.transportError("BLE service discovery failed: \(error.localizedDescription)"))
             readyContinuation = nil
@@ -136,6 +139,7 @@ public final class BLEInfoService: NSObject, CBPeripheralDelegate, @unchecked Se
         }
 
         guard let services = peripheral.services, !services.isEmpty else {
+            MXLog.transport.warning("[BLEInfo] service.none name=\(self.info.name, privacy: .public)")
             debugLog("[BLEInfo] No services found for \(info.name)")
             // Return info as-is (no battery/device info)
             readyContinuation?.resume(returning: info)
@@ -152,11 +156,24 @@ public final class BLEInfoService: NSObject, CBPeripheralDelegate, @unchecked Se
 
     public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?) {
         if let error {
+            MXLog.transport.warning(
+                "[BLEInfo] characteristic.discovery.failed name=\(self.info.name, privacy: .public) service=\(service.uuid.uuidString, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+            )
             debugLog("[BLEInfo] Characteristic discovery failed: \(error)")
             return
         }
 
-        guard let chars = service.characteristics else { return }
+        guard let chars = service.characteristics else {
+            MXLog.transport.warning(
+                "[BLEInfo] characteristic.none name=\(self.info.name, privacy: .public) service=\(service.uuid.uuidString, privacy: .public)"
+            )
+            return
+        }
+        if chars.isEmpty {
+            MXLog.transport.warning(
+                "[BLEInfo] characteristic.empty name=\(self.info.name, privacy: .public) service=\(service.uuid.uuidString, privacy: .public)"
+            )
+        }
 
         for char in chars {
             debugLog("[BLEInfo]   Char: \(char.uuid) in \(service.uuid)")
@@ -184,6 +201,9 @@ public final class BLEInfoService: NSObject, CBPeripheralDelegate, @unchecked Se
 
     public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
         if let error {
+            MXLog.transport.warning(
+                "[BLEInfo] read.failed name=\(self.info.name, privacy: .public) characteristic=\(characteristic.uuid.uuidString, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+            )
             debugLog("[BLEInfo] Read error for \(characteristic.uuid): \(error)")
             decrementPendingAndResolve()
             return

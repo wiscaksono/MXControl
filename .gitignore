@@ -2,5 +2,6 @@
 build/
 .swiftpm/
 .DS_Store
+.tear-failures/
 *.xcodeproj
 *.xcworkspace

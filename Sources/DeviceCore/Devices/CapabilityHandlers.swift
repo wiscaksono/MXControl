@@ -199,7 +199,10 @@ enum CapabilityHandlers {
             device.segmented[CapabilityID.smartShiftWheelMode]?.selected = Int(mode.rawValue)
             device.toggles[CapabilityID.smartShiftActive]?.value = active
             device.smartShiftFeatureIndex = idx
-            ScrollInterceptor.shared.wheelMode = mode == .freeSpin ? .freeSpin : .ratchet
+            ScrollInterceptor.shared.setWheelMode(
+                mode == .freeSpin ? .freeSpin : .ratchet,
+                owner: device.id
+            )
 
             // The physical button wins: keep saved prefs in sync so a reconnect
             // does not restore the previous mode.
@@ -271,7 +274,7 @@ enum CapabilityHandlers {
         device.battery.level = status.level
         device.battery.charging = status.chargingStatus.isCharging
         device.battery.statusText = status.chargingStatus.description
-        logger.info("[CapabilityHandlers] Battery: \(status.level)% \(status.chargingStatus)")
+        MXLog.device.info("[CapabilityHandlers] Battery: \(status.level)% \(status.chargingStatus)")
     }
 
     private static func loadDPI(on device: LogiDevice) async throws {
@@ -303,7 +306,7 @@ enum CapabilityHandlers {
         } else {
             state?.value = info.currentDPI
         }
-        logger.info("[CapabilityHandlers] DPI: \(state?.value ?? info.currentDPI) (range \(device.dpiMin)-\(device.dpiMax))")
+        MXLog.device.info("[CapabilityHandlers] DPI: \(state?.value ?? info.currentDPI) (range \(device.dpiMin)-\(device.dpiMax))")
     }
 
     private static func loadPointerSpeed(on device: LogiDevice) async throws {
@@ -322,7 +325,7 @@ enum CapabilityHandlers {
             )
         }
         device.pointerSpeed = speed
-        logger.info("[CapabilityHandlers] Pointer speed: \(speed)")
+        MXLog.device.info("[CapabilityHandlers] Pointer speed: \(speed)")
     }
 
     /// Whether an auto-disengage value means SmartShift is effectively on.
@@ -462,11 +465,14 @@ enum CapabilityHandlers {
         device.segmented[CapabilityID.smartShiftWheelMode]?.selected = Int(mode.rawValue)
         device.toggles[CapabilityID.smartShiftActive]?.value = active
         device.ints[CapabilityID.smartShiftTorque]?.value = torque
-        ScrollInterceptor.shared.wheelMode = mode == .freeSpin ? .freeSpin : .ratchet
+        ScrollInterceptor.shared.setWheelMode(
+            mode == .freeSpin ? .freeSpin : .ratchet,
+            owner: device.id
+        )
         if fid == SmartShiftFeature.featureId {
-            logger.info("[CapabilityHandlers] SmartShift: mode=\(mode) active=\(active) torque=\(torque) (0x2111)")
+            MXLog.device.info("[CapabilityHandlers] SmartShift: mode=\(mode) active=\(active) torque=\(torque) (0x2111)")
         } else {
-            logger.info("[CapabilityHandlers] SmartShift: mode=\(mode) active=\(active) (0x2110)")
+            MXLog.device.info("[CapabilityHandlers] SmartShift: mode=\(mode) active=\(active) (0x2110)")
         }
     }
 
@@ -495,7 +501,7 @@ enum CapabilityHandlers {
             )
         }
         device.toggles[CapabilityID.thumbWheelInverted]?.value = inverted
-        logger.info("[CapabilityHandlers] Thumb wheel inverted=\(inverted) diverted=\(config.diverted)")
+        MXLog.device.info("[CapabilityHandlers] Thumb wheel inverted=\(inverted) diverted=\(config.diverted)")
     }
 
     private static func loadBacklight(on device: LogiDevice) async throws {
@@ -537,13 +543,13 @@ enum CapabilityHandlers {
             }
             device.toggles[CapabilityID.backlightEnabled]?.value = enabled
             device.ints[CapabilityID.backlightLevel]?.value = level
-            logger.info("[CapabilityHandlers] Backlight: enabled=\(enabled) level=\(level)")
+            MXLog.device.info("[CapabilityHandlers] Backlight: enabled=\(enabled) level=\(level)")
             return
         }
         // No backlight feature: drop the rows so no UI section renders.
         device.toggles.removeValue(forKey: CapabilityID.backlightEnabled)
         device.ints.removeValue(forKey: CapabilityID.backlightLevel)
-        logger.info("[CapabilityHandlers] No backlight feature found")
+        MXLog.device.info("[CapabilityHandlers] No backlight feature found")
     }
 
     private static func loadFnStandardKeys(on device: LogiDevice) async throws {
@@ -575,11 +581,11 @@ enum CapabilityHandlers {
                 )
             }
             device.toggles[CapabilityID.fnStandardKeys]?.value = wantStandard
-            logger.info("[CapabilityHandlers] Fn standard keys: \(wantStandard)")
+            MXLog.device.info("[CapabilityHandlers] Fn standard keys: \(wantStandard)")
             return
         }
         device.toggles.removeValue(forKey: CapabilityID.fnStandardKeys)
-        logger.info("[CapabilityHandlers] No Fn inversion feature found")
+        MXLog.device.info("[CapabilityHandlers] No Fn inversion feature found")
     }
 
     private static func loadHosts(on device: LogiDevice) async throws {
@@ -599,7 +605,7 @@ enum CapabilityHandlers {
                 device.hosts.hosts = hosts
                 device.hosts.currentHostIndex = current
                 device.hosts.hostCount = hosts.count
-                logger.info("[CapabilityHandlers] Hosts: \(hosts.count) slot(s), current \(current + 1)")
+                MXLog.device.info("[CapabilityHandlers] Hosts: \(hosts.count) slot(s), current \(current + 1)")
                 return
             } catch {
                 debugLog("[CapabilityHandlers] 0x1815 enumerate failed (\(error)), trying 0x1814 count")
@@ -621,13 +627,16 @@ enum CapabilityHandlers {
         device.hosts.hosts = (0..<hostInfo.hostCount).map {
             HostsInfoFeature.HostEntry(index: $0, name: "Slot \($0 + 1)", busType: .undefined, isPaired: $0 == hostInfo.currentHost)
         }
-        logger.info("[CapabilityHandlers] Host: \(hostInfo.currentHost + 1)/\(hostInfo.hostCount) (count only)")
+        MXLog.device.info("[CapabilityHandlers] Host: \(hostInfo.currentHost + 1)/\(hostInfo.hostCount) (count only)")
     }
 
     // MARK: - Commit (UI → device + persist)
 
     /// Write the current state value to the device and persist it.
     static func commit(_ id: CapabilityID, on device: LogiDevice) async {
+        MXLog.device.info(
+            "[Device] commit.begin scope=\(device.settingScope, privacy: .public) item=\(id.rawValue, privacy: .public) active=\(device.isSessionActive, privacy: .public)"
+        )
         do {
             switch id {
             case .dpi:
@@ -649,7 +658,7 @@ enum CapabilityHandlers {
                     featureIndex: idx, speed: device.pointerSpeed
                 )
                 SettingsStore.saveValue(device.pointerSpeed, id, scope: device.settingScope)
-                logger.info("[CapabilityHandlers] Pointer speed set to \(device.pointerSpeed)")
+                MXLog.device.info("[CapabilityHandlers] Pointer speed set to \(device.pointerSpeed)")
 
             case .smartShiftWheelMode:
                 guard let mode = SmartShiftFeature.WheelMode(rawValue: UInt8(device.segmented[id]?.selected ?? 2)) else { return }
@@ -673,9 +682,12 @@ enum CapabilityHandlers {
                 }
                 device.segmented[id]?.selected = Int(echoedMode.rawValue)
                 device.toggles[CapabilityID.smartShiftActive]?.value = isSmartShiftActive(echoedAD)
-                ScrollInterceptor.shared.wheelMode = echoedMode == .freeSpin ? .freeSpin : .ratchet
+                ScrollInterceptor.shared.setWheelMode(
+                    echoedMode == .freeSpin ? .freeSpin : .ratchet,
+                    owner: device.id
+                )
                 SettingsStore.saveValue(Int(echoedMode.rawValue), id, scope: device.settingScope)
-                logger.info("[CapabilityHandlers] SmartShift wheel mode: \(echoedMode)")
+                MXLog.device.info("[CapabilityHandlers] SmartShift wheel mode: \(echoedMode)")
 
             case .smartShiftActive:
                 let enabled = device.toggles[id]?.value ?? true
@@ -706,7 +718,9 @@ enum CapabilityHandlers {
                     echoedActive = isSmartShiftActive(status.autoDisengage)
                 }
                 device.toggles[id]?.value = echoedActive
-                ScrollInterceptor.shared.wheelMode = (device.segmented[CapabilityID.smartShiftWheelMode]?.selected == 1) ? .freeSpin : .ratchet
+                let mode: ScrollWheelMode =
+                    (device.segmented[CapabilityID.smartShiftWheelMode]?.selected == 1) ? .freeSpin : .ratchet
+                ScrollInterceptor.shared.setWheelMode(mode, owner: device.id)
                 SettingsStore.saveValue(echoedActive, id, scope: device.settingScope)
 
             case .smartShiftTorque:
@@ -760,7 +774,7 @@ enum CapabilityHandlers {
 
             case .smoothScrollEnabled:
                 let enabled = device.toggles[id]?.value ?? false
-                ScrollInterceptor.shared.isEnabled = enabled
+                device.scrollBehavior?.syncServices()
                 // Cancel any in-flight toggle so the final device state
                 // matches the last user intent.
                 device.hiResTargetTask?.cancel()
@@ -769,17 +783,17 @@ enum CapabilityHandlers {
 
             case .smoothScrollSpeed:
                 let v = device.doubles[id]?.value ?? 3.0
-                ScrollInterceptor.shared.speedMultiplier = v
+                device.scrollBehavior?.syncServices()
                 SettingsStore.saveValue(v, id, scope: device.settingScope)
 
             case .smoothScrollMomentum:
                 let v = device.doubles[id]?.value ?? 0.92
-                ScrollInterceptor.shared.momentumDecay = v
+                device.scrollBehavior?.syncServices()
                 SettingsStore.saveValue(v, id, scope: device.settingScope)
 
             case .smoothScrollThumbSpeed:
                 let v = device.doubles[id]?.value ?? 1.0
-                ScrollInterceptor.shared.thumbSpeedMultiplier = v
+                device.scrollBehavior?.syncServices()
                 SettingsStore.saveValue(v, id, scope: device.settingScope)
 
             case .gestureClickMs, .gestureDragThreshold:
@@ -820,7 +834,9 @@ enum CapabilityHandlers {
             }
         } catch {
             debugLog("[CapabilityHandlers] Commit \(id.rawValue) failed: \(error)")
-            logger.warning("[CapabilityHandlers] Commit \(id.rawValue) failed: \(error.localizedDescription)")
+            MXLog.device.warning(
+                "[Device] commit.failed scope=\(device.settingScope, privacy: .public) item=\(id.rawValue, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+            )
         }
     }
 
@@ -834,7 +850,7 @@ enum CapabilityHandlers {
             featureIndex: idx, dpi: snapped
         )
         device.ints[CapabilityID.dpi]?.value = snapped
-        logger.info("[CapabilityHandlers] DPI set to \(snapped)")
+        MXLog.device.info("[CapabilityHandlers] DPI set to \(snapped)")
     }
 
     private static func writeBacklight(enabled: Bool, level: Int, on device: LogiDevice, index idx: UInt8) async throws {
@@ -857,6 +873,6 @@ enum CapabilityHandlers {
         device.backlightMode = mode
         device.ints[CapabilityID.backlightLevel]?.value = level
         device.backlightOptions = (device.backlightOptions & 0x07) | (UInt8(mode.rawValue) << 3)
-        logger.info("[CapabilityHandlers] Backlight set: enabled=\(enabled) level=\(level)")
+        MXLog.device.info("[CapabilityHandlers] Backlight set: enabled=\(enabled) level=\(level)")
     }
 }

@@ -27,6 +27,9 @@ public enum PointerSpeedFeature {
             softwareId: 0x01
         )
 
+        guard response.params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         return (Int(response.params[0]) << 8) | Int(response.params[1])
     }
 

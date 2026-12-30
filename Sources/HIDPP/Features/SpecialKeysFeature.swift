@@ -131,7 +131,10 @@ public enum SpecialKeysFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 
     // MARK: - Function 1: GetCtrlIdInfo
@@ -160,6 +163,9 @@ public enum SpecialKeysFeature {
         )
 
         let params = response.params
+        guard params.count >= 4 else {
+            throw HIDPPError.invalidResponse
+        }
         let cid = (UInt16(params[0]) << 8) | UInt16(params[1])
         let tid = (UInt16(params[2]) << 8) | UInt16(params[3])
         // flags1 at byte[4], extended flags2 at byte[8]
@@ -208,6 +214,9 @@ public enum SpecialKeysFeature {
         )
 
         let params = response.params
+        guard params.count >= 2 else {
+            throw HIDPPError.invalidResponse
+        }
         let cid = (UInt16(params[0]) << 8) | UInt16(params[1])
         let reportFlags = params.count > 2 ? params[2] : 0
         let remapHi = params.count > 3 ? params[3] : 0

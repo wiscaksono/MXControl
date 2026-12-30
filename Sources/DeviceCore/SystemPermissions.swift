@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreBluetooth
 import CoreGraphics
 import Foundation
+import HIDPP
 import IOKit.hid
 
 /// Real permission probes. Nothing here prompts until the user asks for a
@@ -24,6 +25,7 @@ public struct SystemPermissions: PermissionsService {
     }
 
     public func request(_ kind: PermissionKind) async {
+        MXLog.app.notice("[Permissions] request kind=\(kind.rawValue, privacy: .public)")
         switch kind {
         case .inputMonitoring:
             _ = CGRequestListenEventAccess()

@@ -7,10 +7,10 @@ import Foundation
 /// specific IOHIDDevice — all going through the same underlying `USBTransport` (IOHIDManager).
 public final class DeviceTransportAdapter: HIDTransport, @unchecked Sendable {
 
-    private let transport: USBTransport
+    private let transport: any DiscoveryTransport
     public let targetDeviceUID: String
 
-    public init(transport: USBTransport, targetDeviceUID: String) {
+    public init(transport: any DiscoveryTransport, targetDeviceUID: String) {
         self.transport = transport
         self.targetDeviceUID = targetDeviceUID
     }
@@ -30,13 +30,17 @@ public final class DeviceTransportAdapter: HIDTransport, @unchecked Sendable {
         softwareId: UInt8,
         params: [UInt8]
     ) async throws -> HIDPPResponse {
-        try await transport.sendTo(
+        // Every device request must time out. A device that leaves its host
+        // mid-request never answers; without a timeout the task and its
+        // response waiter hang forever.
+        try await transport.sendWithTimeout(
             targetDeviceUID: targetDeviceUID,
             deviceIndex: deviceIndex,
             featureIndex: featureIndex,
             functionId: functionId,
             softwareId: softwareId,
-            params: params
+            params: params,
+            timeout: nil
         )
     }
 
@@ -53,6 +57,7 @@ public final class DeviceTransportAdapter: HIDTransport, @unchecked Sendable {
             deviceIndex: deviceIndex,
             featureIndex: featureIndex,
             functionId: functionId,
+            softwareId: 0x01,
             params: params,
             timeout: timeout
         )

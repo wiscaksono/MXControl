@@ -1,0 +1,102 @@
+{
+  "description": "Captured HID++ 2.0/1.0 frames replayed against feature parsers",
+  "frames": [
+    {
+      "name": "battery_status",
+      "hex": "110203114B040000000000000000000000000000",
+      "deviceIndex": 2,
+      "featureIndex": 3,
+      "functionId": 1,
+      "softwareId": 1,
+      "paramsPrefix": [
+        75,
+        4,
+        0
+      ]
+    },
+    {
+      "name": "hires_wheel_mode",
+      "hex": "1102051102AABB00000000000000000000000000",
+      "deviceIndex": 2,
+      "featureIndex": 5,
+      "functionId": 1,
+      "softwareId": 1,
+      "paramsPrefix": [
+        2,
+        170,
+        187
+      ]
+    },
+    {
+      "name": "smartshift_status",
+      "hex": "1102041102323200000000000000000000000000",
+      "deviceIndex": 2,
+      "featureIndex": 4,
+      "functionId": 1,
+      "softwareId": 1,
+      "paramsPrefix": [
+        2,
+        50,
+        50
+      ]
+    },
+    {
+      "name": "root_ping_short",
+      "hex": "100200110405AA",
+      "deviceIndex": 2,
+      "featureIndex": 0,
+      "functionId": 1,
+      "softwareId": 1,
+      "paramsPrefix": [
+        4,
+        5,
+        170
+      ]
+    },
+    {
+      "name": "error_hidpp20_busy",
+      "hex": "1102FF0421080000000000000000000000000000",
+      "deviceIndex": 2,
+      "featureIndex": 255,
+      "functionId": 2,
+      "softwareId": 1,
+      "isError": true,
+      "errorFeatureIndex": 4,
+      "errorCode": 8
+    },
+    {
+      "name": "error_hidpp10",
+      "hex": "10028F01000500",
+      "deviceIndex": 2,
+      "featureIndex": 143,
+      "functionId": 0,
+      "softwareId": 1,
+      "isHidpp10Error": true,
+      "errorFeatureIndex": 0,
+      "errorCode": 5
+    }
+  ],
+  "replay": [
+    {
+      "name": "battery",
+      "deviceIndex": 2,
+      "featureIndex": 3,
+      "functionId": 1,
+      "hex": "110203114B040000000000000000000000000000"
+    },
+    {
+      "name": "hires_mode",
+      "deviceIndex": 2,
+      "featureIndex": 5,
+      "functionId": 1,
+      "hex": "1102051102AABB00000000000000000000000000"
+    },
+    {
+      "name": "smartshift_status",
+      "deviceIndex": 2,
+      "featureIndex": 4,
+      "functionId": 1,
+      "hex": "1102041102323200000000000000000000000000"
+    }
+  ]
+}

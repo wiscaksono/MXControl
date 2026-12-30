@@ -6,6 +6,7 @@ excluded:
   - Sources/MXControl/MicMuteOverlay.swift
   - Tests/HIDPPTests
   - Tests/DeviceCoreTests
+  - Tests/ModelHost
 
 disabled_rules:
   - line_length

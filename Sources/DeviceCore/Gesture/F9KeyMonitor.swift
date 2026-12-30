@@ -106,7 +106,7 @@ final class F9KeyMonitor: @unchecked Sendable {
         lock.unlock()
 
         guard AXIsProcessTrusted() else {
-            logger.warning("[F9KeyMonitor] Cannot start: Accessibility permission not granted")
+            MXLog.input.warning("[F9KeyMonitor] Cannot start: Accessibility permission not granted")
             return
         }
 
@@ -131,7 +131,7 @@ final class F9KeyMonitor: @unchecked Sendable {
         self.tapThread = thread
         lock.unlock()
 
-        logger.info("[F9KeyMonitor] Started")
+        MXLog.input.info("[F9KeyMonitor] Started")
     }
 
     func stop() {
@@ -168,7 +168,7 @@ final class F9KeyMonitor: @unchecked Sendable {
         tapThread = nil
         _isRunning = false
         lock.unlock()
-        logger.info("[F9KeyMonitor] Stopped")
+        MXLog.input.info("[F9KeyMonitor] Stopped")
     }
 
     // MARK: - Event Tap Setup
@@ -191,7 +191,7 @@ final class F9KeyMonitor: @unchecked Sendable {
             callback: f9EventCallback,
             userInfo: refcon
         ) else {
-            logger.error("[F9KeyMonitor] Failed to create CGEventTap — check Accessibility permission")
+            MXLog.input.error("[F9KeyMonitor] Failed to create CGEventTap — check Accessibility permission")
             lock.lock()
             // Only clear running state if no newer start/stop superseded us.
             if _generation == generation {

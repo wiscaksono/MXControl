@@ -17,12 +17,23 @@ final class ScrollBehavior: DeviceBehavior {
     }
 
     var hiResScrollFeatureIndex: UInt8? { device.hiResScrollFeatureIndex }
+    private var owner: UUID { device.id }
 
     // MARK: - Load
 
     func load() async {
-        guard device.descriptor.scroll != nil else { return }
-        guard device.hasFeature(HiResScrollFeature.featureId) else { return }
+        guard device.descriptor.scroll != nil, device.isSessionActive else { return }
+        // Claim ownership first so late callbacks from a previous device are
+        // ignored. Release stale hi-res state while this device loads.
+        MXLog.scroll.info(
+            "[ScrollBehavior] load.begin device=\(self.device.name, privacy: .public) active=\(self.device.isSessionActive, privacy: .public) owner=\(String(self.owner.uuidString.prefix(8)), privacy: .public)"
+        )
+        ScrollInterceptor.shared.claim(owner: owner)
+        ScrollInterceptor.shared.detachHiRes()
+        guard device.hasFeature(HiResScrollFeature.featureId) else {
+            MXLog.scroll.info("[ScrollBehavior] load.skip reason=noHiResFeature")
+            return
+        }
 
         do {
             let idx = try await device.featureIndexCache.resolve(
@@ -38,7 +49,10 @@ final class ScrollBehavior: DeviceBehavior {
                 featureIndex: idx
             )
             device.hiResMultiplier = max(caps.multiplier, 1)
-            ScrollInterceptor.shared.hiResPixelsPerTick = 15.0 / Double(device.hiResMultiplier)
+            ScrollInterceptor.shared.setHiResPixelsPerTick(
+                15.0 / Double(device.hiResMultiplier),
+                owner: owner
+            )
 
             let mode = try await HiResScrollFeature.getWheelMode(
                 transport: device.transport,
@@ -61,6 +75,7 @@ final class ScrollBehavior: DeviceBehavior {
                 inverted = UserDefaults.standard.object(forKey: key) == nil
                     || UserDefaults.standard.bool(forKey: key)
             }
+            guard device.isSessionActive else { return }
             if savedHiRes != nil || savedInverted != nil {
                 hiRes = savedHiRes ?? hiRes
                 try await HiResScrollFeature.setWheelMode(
@@ -77,6 +92,7 @@ final class ScrollBehavior: DeviceBehavior {
                     extensionBytes: device.hiResExtensionBytes
                 )
             }
+            guard device.isSessionActive else { return }
             device.toggles[CapabilityID.hiResEnabled]?.value = hiRes
             device.toggles[CapabilityID.hiResInverted]?.value = inverted
 
@@ -87,8 +103,12 @@ final class ScrollBehavior: DeviceBehavior {
                 await setTarget(true)
             }
 
-            logger.info("[ScrollBehavior] HiRes: enabled=\(hiRes) inverted=\(inverted) multiplier=\(self.device.hiResMultiplier)")
+            MXLog.scroll.info("[ScrollBehavior] HiRes: enabled=\(hiRes) inverted=\(inverted) multiplier=\(self.device.hiResMultiplier)")
         } catch {
+            ScrollInterceptor.shared.detachHiRes(owner: owner)
+            MXLog.scroll.warning(
+                "[ScrollBehavior] load.failed device=\(self.device.name, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+            )
             device.loadErrors.append("HiResScroll: \(error.localizedDescription)")
             debugLog("[ScrollBehavior] Load failed: \(error)")
         }
@@ -96,28 +116,22 @@ final class ScrollBehavior: DeviceBehavior {
 
     // MARK: - Service Sync
 
-    /// Push capability-state values into the shared interceptor.
+    /// Push capability-state values into the shared interceptor. Ignored if
+    /// another device has taken ownership of the scroll pipeline.
     func syncServices() {
+        guard device.isSessionActive else { return }
         let t = device.toggles
         let d = device.doubles
-        if let enabled = t[CapabilityID.smoothScrollEnabled]?.value {
-            ScrollInterceptor.shared.isEnabled = enabled
-        }
-        if let natural = t[CapabilityID.hiResInverted]?.value {
-            ScrollInterceptor.shared.naturalScroll = natural
-        }
-        if let speed = d[CapabilityID.smoothScrollSpeed]?.value {
-            ScrollInterceptor.shared.speedMultiplier = speed
-        }
-        if let momentum = d[CapabilityID.smoothScrollMomentum]?.value {
-            ScrollInterceptor.shared.momentumDecay = momentum
-        }
-        if let thumb = d[CapabilityID.smoothScrollThumbSpeed]?.value {
-            ScrollInterceptor.shared.thumbSpeedMultiplier = thumb
-        }
-        if let mode = device.segmented[CapabilityID.smartShiftWheelMode]?.selected {
-            ScrollInterceptor.shared.wheelMode = mode == SmartShiftFeature.WheelMode.freeSpin.rawValue ? .freeSpin : .ratchet
-        }
+        let mode = device.segmented[CapabilityID.smartShiftWheelMode]?.selected
+        ScrollInterceptor.shared.configure(
+            owner: owner,
+            enabled: t[CapabilityID.smoothScrollEnabled]?.value ?? false,
+            natural: t[CapabilityID.hiResInverted]?.value ?? true,
+            speed: d[CapabilityID.smoothScrollSpeed]?.value ?? 3.0,
+            momentum: d[CapabilityID.smoothScrollMomentum]?.value ?? 0.92,
+            thumbSpeed: d[CapabilityID.smoothScrollThumbSpeed]?.value ?? 1.0,
+            wheelMode: mode == Int(SmartShiftFeature.WheelMode.freeSpin.rawValue) ? .freeSpin : .ratchet
+        )
     }
 
     /// Enable or disable HID++ target mode for hi-res scroll data.
@@ -127,7 +141,13 @@ final class ScrollBehavior: DeviceBehavior {
     /// so the smoother receives coarse 30px ticks instead of hi-res data. This
     /// matches the behaviour that worked before the behavior refactor.
     func setTarget(_ enabled: Bool) async {
-        guard let idx = device.hiResScrollFeatureIndex else { return }
+        // Disabling must still reach the hardware as cleanup even after the
+        // session was marked inactive; enabling is only for live sessions.
+        guard !enabled || device.isSessionActive else { return }
+        guard let idx = device.hiResScrollFeatureIndex else {
+            ScrollInterceptor.shared.detachHiRes(owner: owner)
+            return
+        }
         do {
             try await HiResScrollFeature.setWheelMode(
                 transport: device.transport,
@@ -141,13 +161,14 @@ final class ScrollBehavior: DeviceBehavior {
                 inverted: false,
                 extensionBytes: device.hiResExtensionBytes
             )
-            ScrollInterceptor.shared.hiResActive = enabled
-            logger.info("[ScrollBehavior] HiRes target set to \(enabled ? "HID++" : "HID")")
+            if enabled, !device.isSessionActive { return }
+            ScrollInterceptor.shared.setHiResActive(enabled, owner: owner)
+            MXLog.scroll.info("[ScrollBehavior] HiRes target set to \(enabled ? "HID++" : "HID")")
         } catch {
             // Force hiResActive off on failure so the CGEventTap does not
             // suppress scroll events while the device state is unknown.
-            ScrollInterceptor.shared.hiResActive = false
-            logger.warning("[ScrollBehavior] Failed to set HiRes target: \(error.localizedDescription)")
+            ScrollInterceptor.shared.detachHiRes(owner: owner)
+            MXLog.scroll.warning("[ScrollBehavior] Failed to set HiRes target: \(error.localizedDescription)")
         }
     }
 
@@ -161,7 +182,7 @@ final class ScrollBehavior: DeviceBehavior {
         if let isRatchet = HiResScrollFeature.parseRatchetSwitch(params: params) {
             let raw = Int(isRatchet ? SmartShiftFeature.WheelMode.ratchet.rawValue : SmartShiftFeature.WheelMode.freeSpin.rawValue)
             device.segmented[CapabilityID.smartShiftWheelMode]?.selected = raw
-            ScrollInterceptor.shared.wheelMode = isRatchet ? .ratchet : .freeSpin
+            ScrollInterceptor.shared.setWheelMode(isRatchet ? .ratchet : .freeSpin, owner: owner)
             debugLog("[ScrollBehavior] Ratchet switch: \(isRatchet ? "ratchet" : "freeSpin")")
         }
     }

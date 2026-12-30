@@ -26,17 +26,20 @@ enum MacActions {
 
     /// Trigger Mission Control (Ctrl+Fn+UpArrow, SymbolicHotKey ID 32).
     static func missionControl() {
+        MXLog.input.info("[Input] gesture=click action=missionControl")
         postWithCooldown(keyCode: 0x7E, label: "Mission Control")  // kVK_UpArrow
     }
 
     /// Trigger App Exposé (Ctrl+Fn+DownArrow, SymbolicHotKey ID 33).
     /// Shows all windows of the frontmost application.
     static func appExpose() {
+        MXLog.input.info("[Input] gesture=down action=appExpose")
         postWithCooldown(keyCode: 0x7D, label: "App Exposé")  // kVK_DownArrow
     }
 
     /// Switch to the workspace on the LEFT (Ctrl+Fn+LeftArrow, SymbolicHotKey ID 79).
     static func workspaceLeft() {
+        MXLog.input.info("[Input] gesture=right action=workspaceLeft")
         lastWorkspaceSwitchTime = Date()
         postKeyboardShortcut(keyCode: 0x7B)  // kVK_LeftArrow
         debugLog("[MacActions] Workspace Left triggered")
@@ -44,6 +47,7 @@ enum MacActions {
 
     /// Switch to the workspace on the RIGHT (Ctrl+Fn+RightArrow, SymbolicHotKey ID 81).
     static func workspaceRight() {
+        MXLog.input.info("[Input] gesture=left action=workspaceRight")
         lastWorkspaceSwitchTime = Date()
         postKeyboardShortcut(keyCode: 0x7C)  // kVK_RightArrow
         debugLog("[MacActions] Workspace Right triggered")
@@ -51,11 +55,13 @@ enum MacActions {
 
     /// Navigate back in the frontmost app using Cmd+[.
     static func navigateBack() {
+        MXLog.input.info("[Input] button=back action=navigateBack")
         postCommandShortcut(keyCode: 0x21, label: "Back")  // kVK_ANSI_LeftBracket
     }
 
     /// Navigate forward in the frontmost app using Cmd+].
     static func navigateForward() {
+        MXLog.input.info("[Input] button=forward action=navigateForward")
         postCommandShortcut(keyCode: 0x1E, label: "Forward")  // kVK_ANSI_RightBracket
     }
 
@@ -87,19 +93,25 @@ enum MacActions {
 
     private static func postKeyboardShortcut(keyCode: CGKeyCode) {
         guard AXIsProcessTrusted() else {
-            debugLog("[MacActions] ERROR: Not trusted for accessibility")
+            MXLog.input.warning(
+                "[Input] shortcut.failed key=0x\(String(format: "%02X", keyCode), privacy: .public) reason=accessibilityNotGranted"
+            )
             return
         }
 
         guard let source = CGEventSource(stateID: .privateState) else {
-            debugLog("[MacActions] ERROR: Failed to create CGEventSource")
+            MXLog.input.warning(
+                "[Input] shortcut.failed key=0x\(String(format: "%02X", keyCode), privacy: .public) reason=eventSource"
+            )
             return
         }
 
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
         else {
-            debugLog("[MacActions] ERROR: Failed to create CGEvent for keyCode 0x\(String(format: "%02X", keyCode))")
+            MXLog.input.warning(
+                "[Input] shortcut.failed key=0x\(String(format: "%02X", keyCode), privacy: .public) reason=eventCreate"
+            )
             return
         }
 
@@ -115,19 +127,25 @@ enum MacActions {
 
     private static func postCommandShortcut(keyCode: CGKeyCode, label: String) {
         guard AXIsProcessTrusted() else {
-            debugLog("[MacActions] ERROR: Not trusted for accessibility")
+            MXLog.input.warning(
+                "[Input] shortcut.failed label=\(label, privacy: .public) reason=accessibilityNotGranted"
+            )
             return
         }
 
         guard let source = CGEventSource(stateID: .privateState) else {
-            debugLog("[MacActions] ERROR: Failed to create CGEventSource")
+            MXLog.input.warning(
+                "[Input] shortcut.failed label=\(label, privacy: .public) reason=eventSource"
+            )
             return
         }
 
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
         else {
-            debugLog("[MacActions] ERROR: Failed to create command event for keyCode 0x\(String(format: "%02X", keyCode))")
+            MXLog.input.warning(
+                "[Input] shortcut.failed label=\(label, privacy: .public) reason=eventCreate"
+            )
             return
         }
 
@@ -166,6 +184,7 @@ enum MacActions {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         let result = AXIsProcessTrustedWithOptions(options)
         if !result {
+            MXLog.input.warning("[Input] accessibility.request result=false")
             debugLog("[MacActions] Accessibility NOT granted.")
         }
         return result

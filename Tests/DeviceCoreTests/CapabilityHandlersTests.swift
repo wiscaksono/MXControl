@@ -4,7 +4,7 @@ import Testing
 @testable import HIDPP
 
 /// Wire-format regressions that the UI layer cannot catch on its own.
-@Suite("Capability Handlers")
+@Suite("Capability Handlers", .scrollSerialized)
 @MainActor
 struct CapabilityHandlersTests {
 

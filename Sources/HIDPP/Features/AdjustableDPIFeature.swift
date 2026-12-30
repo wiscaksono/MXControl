@@ -46,7 +46,10 @@ public enum AdjustableDPIFeature {
             softwareId: 0x01
         )
 
-        return Int(response.params[0])
+        guard let value = response.params.first else {
+            throw HIDPPError.invalidResponse
+        }
+        return Int(value)
     }
 
     // MARK: - Function 1: GetSensorDPIList
@@ -128,6 +131,9 @@ public enum AdjustableDPIFeature {
         )
 
         let params = response.params
+        guard params.count >= 3 else {
+            throw HIDPPError.invalidResponse
+        }
         // param[0] = sensorIndex echo
         // param[1-2] = current DPI (big-endian)
         let currentDPI = (Int(params[1]) << 8) | Int(params[2])

@@ -158,6 +158,9 @@ struct OnboardingScreen: View {
     }
 
     private func primaryAction() {
+        logger.notice(
+            "[Onboarding] action kind=\(currentKind.rawValue, privacy: .public) status=\(permissions.status(for: currentKind).label, privacy: .public)"
+        )
         switch permissions.status(for: currentKind) {
         case .granted:
             if isLastStep {

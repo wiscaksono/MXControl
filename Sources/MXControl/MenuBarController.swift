@@ -103,10 +103,13 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private func handle(_ action: UIAction) {
         switch action {
         case .quit:
+            logger.notice("[Lifecycle] quit requested from popover")
             NSApp.terminate(nil)
         case .openPermissionSettings, .openPermissionPane(.inputMonitoring):
+            logger.notice("[App] action=openPermissionPane kind=inputMonitoring")
             openPermissionSettings()
         case let .openPermissionPane(kind):
+            logger.notice("[App] action=openPermissionPane kind=\(kind.rawValue, privacy: .public)")
             openPermissionPane(kind)
         case .finishOnboarding:
             DeviceCoreRuntime.shared.finishOnboarding()
@@ -115,6 +118,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             DeviceCoreRuntime.shared.requestNotificationsIfNeeded()
             model.handle(action)
         case .relaunchApp:
+            logger.notice("[Lifecycle] relaunch requested")
             relaunch()
         case let .activate(itemID) where itemID == "general.reset":
             confirmReset()
@@ -133,6 +137,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     /// it back without rebuilding the popover.
     private func applyMenuBarVisibility() {
         let hidden = model.state.settingValue("general.hideMenuBarIcon") == .bool(true)
+        logger.notice("[App] menuBar.hide hidden=\(hidden, privacy: .public)")
         if hidden {
             popover.performClose(nil)
         }
@@ -155,6 +160,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            logger.notice("[App] launchAtLogin enabled=\(enabled, privacy: .public)")
         } catch {
             logger
                 .error(
@@ -176,7 +182,9 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         alert.addButton(withTitle: "Reset")
         alert.addButton(withTitle: "Cancel")
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let confirmed = alert.runModal() == .alertFirstButtonReturn
+        logger.notice("[App] resetAll.confirm confirmed=\(confirmed, privacy: .public)")
+        guard confirmed else { return }
         model.handle(.resetAll)
     }
 
@@ -205,6 +213,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
         }
         guard let url = URL(string: target) else { return }
+        logger.info("[App] openPermissionPane kind=\(kind.rawValue, privacy: .public)")
         NSWorkspace.shared.open(url)
     }
 }

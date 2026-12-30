@@ -38,9 +38,9 @@ enum BatteryNotifier {
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error {
-                logger.warning("[BatteryNotifier] Permission error: \(error.localizedDescription)")
+                MXLog.device.warning("[BatteryNotifier] Permission error: \(error.localizedDescription)")
             } else {
-                logger.info("[BatteryNotifier] Notification permission granted: \(granted)")
+                MXLog.device.info("[BatteryNotifier] Notification permission granted: \(granted)")
             }
         }
     }
@@ -66,7 +66,7 @@ enum BatteryNotifier {
         // Reset notification state when charging starts (allows re-notify on next discharge)
         if isCharging {
             if deviceState.warningSent || deviceState.criticalSent {
-                logger.debug("[BatteryNotifier] \(deviceName) charging — reset notification state")
+                MXLog.device.debug("[BatteryNotifier] \(deviceName) charging — reset notification state")
             }
             deviceState.warningSent = false
             deviceState.criticalSent = false
@@ -83,7 +83,7 @@ enum BatteryNotifier {
             )
             deviceState.criticalSent = true
             deviceState.warningSent = true  // Don't also fire warning
-            logger.info("[BatteryNotifier] \(deviceName) critical notification sent (\(level)%)")
+            MXLog.device.info("[BatteryNotifier] \(deviceName) critical notification sent (\(level)%)")
         }
         // Warning: configured threshold
         else if level <= warningThreshold && !deviceState.warningSent {
@@ -93,7 +93,7 @@ enum BatteryNotifier {
                 identifier: "\(scope)-warning"
             )
             deviceState.warningSent = true
-            logger.info("[BatteryNotifier] \(deviceName) warning notification sent (\(level)%)")
+            MXLog.device.info("[BatteryNotifier] \(deviceName) warning notification sent (\(level)%)")
         }
 
         state[scope] = deviceState
@@ -115,7 +115,7 @@ enum BatteryNotifier {
 
         UNUserNotificationCenter.current().add(request) { error in
             if let error {
-                logger.warning("[BatteryNotifier] Failed to send notification: \(error.localizedDescription)")
+                MXLog.device.warning("[BatteryNotifier] Failed to send notification: \(error.localizedDescription)")
             }
         }
     }

@@ -118,6 +118,26 @@ public struct HIDPPResponse: Sendable {
         guard let rid = ReportID(rawValue: data[0]) else { return nil }
         guard data.count >= rid.reportLength else { return nil }
 
+        // HID++ 2.0 error response layout:
+        // [reportId, deviceIndex, 0xFF, requestedFeatureIndex,
+        //  requestedFunctionId | softwareId, errorCode, ...padding]
+        // Normalize params to [errorFeatureIndex, errorCode, ...] so the
+        // public errorFeatureIndex/errorCode helpers agree with USBTransport.
+        if data[2] == 0xFF, rid.reportLength > 5 {
+            let requestedFeatureIndex = data[3]
+            let funcAndSoftware = data[4]
+            let errorCode = data[5]
+            let rest = Array(data[6..<rid.reportLength])
+            return HIDPPResponse(
+                reportId: rid,
+                deviceIndex: data[1],
+                featureIndex: data[2],
+                functionId: (funcAndSoftware >> 4) & 0x0F,
+                softwareId: funcAndSoftware & 0x0F,
+                params: [requestedFeatureIndex, errorCode] + rest
+            )
+        }
+
         let params = Array(data[4..<rid.reportLength])
 
         return HIDPPResponse(

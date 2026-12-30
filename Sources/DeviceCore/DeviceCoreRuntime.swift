@@ -20,6 +20,9 @@ public final class DeviceCoreRuntime {
     /// that so the user knows why the dialog appeared.
     public func start() {
         applyBluetoothPreference()
+        MXLog.app.info(
+            "[Runtime] start useBluetooth=\(self.manager.useBluetooth, privacy: .public) micMuted=\(MicMuteEngine.shared.isMuted, privacy: .public)"
+        )
         MicMuteEngine.shared.startDeviceMonitoring()
 
         // External mute/volume changes (Control Center, the input slider, Teams)
@@ -44,6 +47,7 @@ public final class DeviceCoreRuntime {
     /// Bluetooth is decided in onboarding before this is called.
     public func finishOnboarding() {
         manager.useBluetooth = CBManager.authorization == .allowedAlways
+        MXLog.app.info("[Runtime] finishOnboarding useBluetooth=\(self.manager.useBluetooth, privacy: .public)")
     }
 
     private func applyBluetoothPreference() {
@@ -57,6 +61,7 @@ public final class DeviceCoreRuntime {
     public func requestNotificationsIfNeeded() {
         guard !UserDefaults.standard.bool(forKey: Self.notificationsRequestedKey) else { return }
         UserDefaults.standard.set(true, forKey: Self.notificationsRequestedKey)
+        MXLog.app.info("[Runtime] requestNotifications firstTime=true")
         BatteryNotifier.setup()
     }
 
@@ -75,11 +80,17 @@ public final class DeviceCoreRuntime {
     /// synthesizing scroll events, hand the wheel back to macOS, then tear the
     /// transport down.
     public func shutdown() async {
-        ScrollInterceptor.shared.isEnabled = false
+        MXLog.app.notice("[Runtime] shutdown.begin")
+        let startedAt = ContinuousClock.now
+        ScrollInterceptor.shared.releaseAll()
         await manager.resetScrollTargetForAllDevices()
         manager.stopDiscovery()
         F9KeyMonitor.shared.isEnabled = false
         MicMuteEngine.shared.restoreForTermination()
+        let duration = startedAt.duration(to: .now)
+        let ms = duration.components.seconds * 1000
+            + duration.components.attoseconds / 1_000_000_000_000_000
+        MXLog.app.notice("[Runtime] shutdown.end durationMs=\(ms, privacy: .public)")
     }
 
     public func scan(force: Bool = false) async -> DeviceSnapshot {
@@ -89,21 +100,37 @@ public final class DeviceCoreRuntime {
         // nothing is known yet; an explicit refresh forces it. The probe
         // swaps devices in as it finds them, so a forced rescan no longer
         // wipes the visible list while it runs.
+        let startedAt = ContinuousClock.now
+        let didRescan: Bool
         if !manager.isScanning, (manager.devices.isEmpty || force) {
             manager.rescan()
+            didRescan = true
+        } else {
+            didRescan = false
         }
+        MXLog.app.info(
+            "[Runtime] scan.start force=\(force, privacy: .public) didRescan=\(didRescan, privacy: .public) managerScanning=\(self.manager.isScanning, privacy: .public) knownDevices=\(self.manager.devices.count, privacy: .public)"
+        )
 
         // Wait for the probe itself instead of a fixed UI deadline. A full
         // receiver probe (absent-index timeouts plus capability load) takes
         // far longer than 3s; returning early snapshots an empty in-flight
         // probe and adopts it as the final state.
         let deadline = ContinuousClock.now + .seconds(15)
+        var timedOut = false
         while manager.isScanning, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(150))
         }
+        if manager.isScanning {
+            timedOut = true
+            MXLog.app.warning("[Runtime] scan.timeout deadlineMs=15000")
+        }
         let result = snapshot()
-        logger.info(
-            "[Runtime] Scan finished: \(result.devices.count) device(s) warning=\(result.warning ?? "none", privacy: .public)"
+        let duration = startedAt.duration(to: .now)
+        let ms = duration.components.seconds * 1000
+            + duration.components.attoseconds / 1_000_000_000_000_000
+        MXLog.app.info(
+            "[Runtime] scan.end force=\(force, privacy: .public) devices=\(result.devices.count, privacy: .public) details=\(result.details.count, privacy: .public) warning=\(result.warning ?? "none", privacy: .public) timedOut=\(timedOut, privacy: .public) durationMs=\(ms, privacy: .public)"
         )
         return result
     }
@@ -112,7 +139,7 @@ public final class DeviceCoreRuntime {
         var summaries: [DeviceSummary] = []
         var details: [DeviceID: DeviceDetail] = [:]
 
-        for device in manager.devices {
+        for device in manager.devices where device.isSessionActive {
             let summary = summary(for: device)
             summaries.append(summary)
             details[summary.id] = detail(for: device, summary: summary)
@@ -144,7 +171,13 @@ public final class DeviceCoreRuntime {
 
     /// Forget every saved preference and let the devices report their defaults.
     public func clearSettings() async -> DeviceSnapshot? {
+        guard !manager.isScanning else {
+            MXLog.app.warning("[Runtime] clearSettings.rejected reason=scanning")
+            return nil
+        }
+        MXLog.app.notice("[Runtime] clearSettings.begin devices=\(self.manager.devices.count, privacy: .public)")
         for device in manager.devices {
+            guard device.isFeaturesLoaded, device.isSessionActive else { continue }
             SettingsStore.clearSettings(for: device.settingScope)
             await device.loadCapabilities()
         }
@@ -165,8 +198,22 @@ public final class DeviceCoreRuntime {
     /// Apply one UI edit to the matching device, then hand back the device's
     /// own values so clamping and snapping are reflected in the UI.
     public func apply(_ change: DeviceChange) async -> DeviceSnapshot? {
-        guard let device = manager.devices.first(where: { deviceID(for: $0) == change.deviceID })
-        else {
+        guard !manager.isScanning else {
+            MXLog.app.warning(
+                "[Runtime] apply.rejected device=\(change.deviceID.description, privacy: .public) item=\(change.itemID, privacy: .public) reason=scanning"
+            )
+            return nil
+        }
+        guard let device = manager.devices.first(where: { deviceID(for: $0) == change.deviceID }) else {
+            MXLog.app.warning(
+                "[Runtime] apply.rejected device=\(change.deviceID.description, privacy: .public) item=\(change.itemID, privacy: .public) reason=unknownDevice"
+            )
+            return nil
+        }
+        guard device.isFeaturesLoaded, device.isSessionActive else {
+            MXLog.app.warning(
+                "[Runtime] apply.rejected device=\(change.deviceID.description, privacy: .public) item=\(change.itemID, privacy: .public) loaded=\(device.isFeaturesLoaded, privacy: .public) active=\(device.isSessionActive, privacy: .public)"
+            )
             return nil
         }
 
@@ -271,6 +318,11 @@ public final class DeviceCoreRuntime {
     }
 
     private func sections(for device: LogiDevice) -> [SettingSection] {
+        // The device is published as soon as its identity is known, before
+        // capability loading finishes. Hide interactive rows until then so a
+        // user edit cannot race the load and get overwritten.
+        guard device.isFeaturesLoaded, device.isSessionActive else { return [] }
+
         var grouped: [String: [SettingItem]] = [:]
         var order: [String] = []
 

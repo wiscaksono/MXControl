@@ -18,6 +18,8 @@ final class StubHIDTransport: HIDTransport, @unchecked Sendable {
 
     /// When true, every send throws .timeout (device unreachable).
     var shouldFail = false
+    /// Optional simulated wireless wake latency before responding.
+    var responseDelay: Duration?
 
     func respond(featureIndex: UInt8, functionId: UInt8, params: [UInt8]) {
         responses["\(featureIndex):\(functionId)"] = HIDPPResponse(
@@ -37,6 +39,9 @@ final class StubHIDTransport: HIDTransport, @unchecked Sendable {
         softwareId: UInt8,
         params: [UInt8]
     ) async throws -> HIDPPResponse {
+        if let responseDelay {
+            try await Task.sleep(for: responseDelay)
+        }
         if shouldFail { throw HIDPPError.timeout }
         sent.append(Sent(featureIndex: featureIndex, functionId: functionId, params: params))
         if let response = responses["\(featureIndex):\(functionId)"] {

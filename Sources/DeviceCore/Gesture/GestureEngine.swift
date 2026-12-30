@@ -63,6 +63,8 @@ final class GestureEngine: @unchecked Sendable {
 
     /// The CID of the thumb/gesture button.
     let thumbCID: UInt16
+    /// Injectable clock for deterministic timing tests.
+    private let now: @Sendable () -> ContinuousClock.Instant
 
     // MARK: - Action Callbacks (injectable for testing)
 
@@ -83,8 +85,12 @@ final class GestureEngine: @unchecked Sendable {
 
     // MARK: - Init
 
-    init(thumbCID: UInt16 = 0x00C3) {
+    init(
+        thumbCID: UInt16 = 0x00C3,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self.thumbCID = thumbCID
+        self.now = now
         debugLog("[GestureEngine] Initialized for CID 0x\(String(format: "%04X", thumbCID))")
     }
 
@@ -102,7 +108,7 @@ final class GestureEngine: @unchecked Sendable {
         case .idle:
             if isThumbPressed {
                 state = .pending
-                pressTime = .now
+                pressTime = now()
                 accumulatedDeltaX = 0
                 accumulatedDeltaY = 0
                 debugLog("[GestureEngine] Thumb button PRESSED → PENDING")
@@ -147,7 +153,7 @@ final class GestureEngine: @unchecked Sendable {
 
             // Time-gate: don't check drag threshold until click time window has passed
             // (rounded, not truncated, so a 200ms limit doesn't flap at 199ms).
-            let elapsed = ContinuousClock.now - pressTime
+            let elapsed = now() - pressTime
             if elapsed >= .milliseconds(Int((clickTimeLimit * 1000).rounded())) {
                 let absDX = abs(accumulatedDeltaX)
                 let absDY = abs(accumulatedDeltaY)

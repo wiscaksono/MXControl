@@ -1,7 +1,14 @@
 import HIDPP
 import CoreGraphics
 import AppKit
+import Foundation
 import os
+
+extension Notification.Name {
+    /// Scroll fell back from HID++ hi-res input to native HID input. The
+    /// device layer reloads the owning device so sleep-reset state returns.
+    static let scrollDeviceNeedsRearm = Notification.Name("com.mxcontrol.scrollDeviceNeedsRearm")
+}
 
 /// Intercepts macOS scroll wheel events via CGEventTap and applies smooth scrolling.
 ///
@@ -20,21 +27,24 @@ final class ScrollInterceptor: @unchecked Sendable {
 
     // MARK: - State
 
-    /// Lock protecting flags that are written from @MainActor but read from
-    /// the CGEventTap / transport background threads.
-    private let flagLock = OSAllocatedUnfairLock()
+    /// Lock protecting pipeline ownership/state, written from @MainActor and
+    /// read from the CGEventTap / transport background threads.
+    private let pipelineLock = OSAllocatedUnfairLock(initialState: ScrollPipelineState())
+    private let ringLock = NSLock()
 
     /// Guards the tap lifecycle (_isRunning, machPort, source, thread,
     /// runloop, generation). NSLock — not OSAllocatedUnfairLock — because
     /// withLock's @Sendable closure cannot capture non-Sendable CF types.
     private let lock = NSLock()
 
-    private var _isRunning = false
+    private let tapLifecycle = ScrollTapLifecycle()
     var isRunning: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isRunning
+        tapLifecycle.isRunning
     }
+
+    /// Test seam: permission probe and tap install hook.
+    var permissionCheck: @Sendable () -> Bool = { AXIsProcessTrusted() }
+    var tapInstallOverride: (@Sendable (Int) -> Bool)?
 
     fileprivate var machPort: CFMachPort? {
         get {
@@ -52,9 +62,6 @@ final class ScrollInterceptor: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var tapThread: Thread?
     private var tapRunLoop: CFRunLoop?
-    /// Lifecycle generation: incremented on every start/stop so a late tap
-    /// install from a previous start can never leak past a stop.
-    private var _generation = 0
 
     /// The smoother that processes intercepted scroll deltas.
     let smoother = ScrollSmoother()
@@ -62,18 +69,26 @@ final class ScrollInterceptor: @unchecked Sendable {
     /// Whether smooth scrolling is enabled. When false, events pass through unmodified.
     /// Setting true while a previous start failed (e.g. permission denied)
     /// retries the start, so granting Accessibility later recovers automatically.
-    private var _isEnabled = false
     var isEnabled: Bool {
-        get { flagLock.withLock { _isEnabled } }
+        get { pipelineLock.withLock { $0.isEnabled } }
         set {
-            flagLock.withLock { _isEnabled = newValue }
-            // Read the lifecycle flag through its own lock; `_isRunning` is
-            // guarded by `lock`, not by `flagLock`.
-            let running = isRunning
-            if newValue && !running {
+            let ownerPresent = pipelineLock.withLock { state -> Bool in
+                state.isEnabled = newValue
+                return state.owner != nil
+            }
+            let action = ScrollTapPolicy.decision(
+                enabled: newValue,
+                running: isRunning,
+                hasOwner: ownerPresent,
+                permissionGranted: permissionCheck()
+            )
+            switch action {
+            case .start:
                 start()
-            } else if !newValue && running {
+            case .stop:
                 stop()
+            case .none:
+                break
             }
         }
     }
@@ -81,9 +96,130 @@ final class ScrollInterceptor: @unchecked Sendable {
     /// Retry a pending start (e.g. after the user grants Accessibility).
     /// No-op unless enabled but not running.
     func retryIfNeeded() {
-        if isEnabled && !isRunning {
+        let action = ScrollTapPolicy.retryDecision(
+            enabled: isEnabled,
+            running: isRunning,
+            hasOwner: pipelineLock.withLock { $0.owner != nil },
+            permissionGranted: permissionCheck()
+        )
+        if action == .start {
+            MXLog.scroll.info("[Scroll] tap.retry")
             start()
         }
+    }
+
+    /// Make one device the owner of the shared scroll pipeline. Late callbacks
+    /// from a removed device are ignored once another device claims ownership.
+    func claim(owner: UUID) {
+        let previous = pipelineLock.withLock { $0.claim(owner: owner) }
+        if previous != owner {
+            MXLog.scroll.info(
+                "[Scroll] owner.claim owner=\(Self.short(owner), privacy: .public) previous=\(Self.short(previous), privacy: .public)"
+            )
+        }
+    }
+
+    static func short(_ id: UUID?) -> String {
+        id.map { String($0.uuidString.prefix(8)) } ?? "none"
+    }
+
+    func isOwned(by owner: UUID) -> Bool {
+        pipelineLock.withLock { $0.isOwned(by: owner) }
+    }
+
+    var ownerID: UUID? {
+        pipelineLock.withLock { $0.owner }
+    }
+
+    /// Push all scalar scroll preferences if `owner` still owns the pipeline.
+    func configure(
+        owner: UUID,
+        enabled: Bool,
+        natural: Bool,
+        speed: Double,
+        momentum: Double,
+        thumbSpeed: Double,
+        wheelMode: ScrollWheelMode
+    ) {
+        guard isOwned(by: owner) else { return }
+        isEnabled = enabled
+        naturalScroll = natural
+        speedMultiplier = speed
+        momentumDecay = momentum
+        thumbSpeedMultiplier = thumbSpeed
+        self.wheelMode = wheelMode
+        MXLog.scroll.info(
+            "[Scroll] configure owner=\(Self.short(owner), privacy: .public) enabled=\(enabled, privacy: .public) natural=\(natural, privacy: .public) speed=\(speed, privacy: .public) momentum=\(momentum, privacy: .public) thumbSpeed=\(thumbSpeed, privacy: .public) mode=\(String(describing: wheelMode), privacy: .public)"
+        )
+    }
+
+    func setWheelMode(_ mode: ScrollWheelMode, owner: UUID) {
+        guard isOwned(by: owner) else { return }
+        let previous = wheelMode
+        wheelMode = mode
+        if previous != mode {
+            MXLog.scroll.info(
+                "[Scroll] wheelMode owner=\(Self.short(owner), privacy: .public) mode=\(String(describing: mode), privacy: .public)"
+            )
+        }
+    }
+
+    func setHiResPixelsPerTick(_ value: Double, owner: UUID) {
+        let applied = pipelineLock.withLock { state -> Bool in
+            guard state.isOwned(by: owner) else { return false }
+            state.hiResPixelsPerTick = value
+            return true
+        }
+        guard applied else { return }
+        MXLog.scroll.info(
+            "[Scroll] hires.ppt owner=\(Self.short(owner), privacy: .public) value=\(value, privacy: .public)"
+        )
+    }
+
+    func setEnabled(_ enabled: Bool, owner: UUID) {
+        guard isOwned(by: owner) else { return }
+        isEnabled = enabled
+    }
+
+    func setHiResActive(_ active: Bool, owner: UUID) {
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let changed = pipelineLock.withLock {
+            $0.setHiResActive(active, owner: owner, now: now)
+        }
+        if changed {
+            MXLog.scroll.info(
+                "[Scroll] hires.active owner=\(Self.short(owner), privacy: .public) active=\(active, privacy: .public)"
+            )
+        }
+    }
+
+    func detachHiRes(owner: UUID) {
+        let changed = pipelineLock.withLock { $0.detachHiRes(owner: owner) }
+        if changed {
+            MXLog.scroll.info("[Scroll] hires.detach owner=\(Self.short(owner), privacy: .public) reason=owner")
+        }
+    }
+
+    /// Release the pipeline. With `owner`, only releases when that device is
+    /// still the active owner; without it, clears everything (rescan/shutdown).
+    /// Hand ownership to a replacement LogiDevice instance without dropping
+    /// the active hi-res state (used when a rescan replaces a device in place).
+    func transferOwnership(from old: UUID, to new: UUID) {
+        let transferred = pipelineLock.withLock { $0.transferOwnership(from: old, to: new) }
+        if transferred {
+            MXLog.scroll.info(
+                "[Scroll] owner.transfer from=\(Self.short(old), privacy: .public) to=\(Self.short(new), privacy: .public) hiresActive=\(self.hiResActive, privacy: .public)"
+            )
+        }
+    }
+
+    func releaseAll(owner: UUID? = nil) {
+        let released = pipelineLock.withLock { $0.releaseAll(owner: owner) }
+        guard released else { return }
+        MXLog.scroll.info(
+            "[Scroll] owner.release owner=\(Self.short(owner), privacy: .public) running=\(self.isRunning, privacy: .public)"
+        )
+        if isRunning { stop() }
     }
 
     /// Scroll speed multiplier (0.5 = half speed, 3.0 = triple).
@@ -111,20 +247,60 @@ final class ScrollInterceptor: @unchecked Sendable {
         set { smoother.wheelMode = newValue }
     }
 
-    /// When true, scroll data comes from HID++ hi-res notifications instead of CGEvent.
-    /// CGEventTap suppresses vertical mouse scroll events without feeding them to the smoother.
-    private var _hiResActive: Bool = false
     var hiResActive: Bool {
-        get { flagLock.withLock { _hiResActive } }
-        set { flagLock.withLock { _hiResActive = newValue } }
+        get { pipelineLock.withLock { $0.hiResActive } }
+        set {
+            let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            pipelineLock.withLock {
+                $0.hiResActive = newValue
+                if newValue {
+                    $0.lastHiResEventAt = now
+                }
+            }
+        }
+    }
+
+    /// Drop HID++ hi-res ownership. Called when the driving device leaves or
+    /// before a newly connected device is armed, so the tap falls back to
+    /// native scroll instead of suppressing wheel events with no HID++ source.
+    func detachHiRes() {
+        let wasActive = pipelineLock.withLock { $0.detachHiRes() }
+        if wasActive {
+            MXLog.scroll.info(
+                "[Scroll] hires.detach owner=\(Self.short(self.ownerID), privacy: .public) reason=explicit"
+            )
+        }
+    }
+
+    /// Whether a HID++ wheel notification arrived inside the freshness window.
+    static func isRecentHiResEvent(lastEventAt: UInt64, now: UInt64) -> Bool {
+        ScrollPipelineState.isRecentHiResEvent(lastEventAt: lastEventAt, now: now)
+    }
+
+    /// True while HID++ wheel data is recent enough to trust that the device
+    /// is still in HID++ target mode. If the device fell back to native HID
+    /// (sleep, reset, reconnect), the tap must stop suppressing its events.
+    func hasRecentHiResActivity(now: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) -> Bool {
+        pipelineLock.withLock { $0.hasRecentHiResActivity(now: now) }
+    }
+
+    /// Decide what to do with a native CGEvent scroll while hi-res may be active.
+    func nativeScrollDecision(
+        lineY: Double,
+        now: UInt64 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    ) -> ScrollPipelineState.NativeScrollDecision {
+        pipelineLock.withLock { $0.nativeScrollDecision(lineY: lineY, now: now) }
     }
 
     /// Hi-res pixels per tick, set by MouseDevice after loading device capabilities.
     /// Default: 15.0 / 15 = 1.0 (MX Master 3S multiplier = 15).
-    private var _hiResPixelsPerTick: Double = 1.0
     var hiResPixelsPerTick: Double {
-        get { flagLock.withLock { _hiResPixelsPerTick } }
-        set { flagLock.withLock { _hiResPixelsPerTick = newValue } }
+        get { pipelineLock.withLock { $0.hiResPixelsPerTick } }
+        set { pipelineLock.withLock { $0.hiResPixelsPerTick = newValue } }
+    }
+
+    static func isSyntheticEvent(userData: Int64) -> Bool {
+        ScrollPipelineState.isSyntheticEvent(userData: userData)
     }
 
     // MARK: - Hi-Res Scroll Acceleration
@@ -142,10 +318,9 @@ final class ScrollInterceptor: @unchecked Sendable {
     /// Natural Scrolling toggle. The device's invert bit already flips the
     /// reported deltas, so applying the macOS preference here too inverted
     /// the wheel a second time.
-    private var _naturalScroll: Bool = true
     var naturalScroll: Bool {
-        get { flagLock.withLock { _naturalScroll } }
-        set { flagLock.withLock { _naturalScroll = newValue } }
+        get { pipelineLock.withLock { $0.naturalScroll } }
+        set { pipelineLock.withLock { $0.naturalScroll = newValue } }
     }
 
     /// Fast-path handler for hi-res scroll data. Called directly from the transport
@@ -156,38 +331,44 @@ final class ScrollInterceptor: @unchecked Sendable {
     /// input event rate as a proxy for scroll speed:
     ///   - Slow scroll (few events/100ms) → ~1x (no boost)
     ///   - Fast scroll (many events/100ms) → up to ~4x amplification
-    func handleHiResScroll(deltaV: Int16, deltaX: Int16 = 0, hiRes: Bool) {
+    func handleHiResScroll(deltaV: Int16, deltaX: Int16 = 0, hiRes: Bool, owner: UUID? = nil) {
         // True nanoseconds on every architecture. mach_absolute_time() is a
         // 24 MHz tick on Apple Silicon, which stretched this window to 4.2s.
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
-        // Ring buffer: append timestamp, prune expired entries from head.
-        // Lock-protected: reachable from any transport thread.
-        let eventRate: Double = flagLock.withLock {
+        // One lock transaction: verify owner and update freshness/ring.
+        guard let tuning = pipelineLock.withLock({
+            $0.recordHiResEvent(owner: owner, now: now)
+        }) else { return }
+        let eventRate: Double = ringLock.withLock {
             let writeIdx = (ringHead + ringCount) % ringCapacity
             timestampRing[writeIdx] = now
-            if ringCount < ringCapacity { ringCount += 1 } else { ringHead = (ringHead + 1) % ringCapacity }
-            while ringCount > 0 && (now &- timestampRing[ringHead]) > accelerationWindow {
+            if ringCount < ringCapacity {
+                ringCount += 1
+            } else {
+                ringHead = (ringHead + 1) % ringCapacity
+            }
+            while ringCount > 0, (now &- timestampRing[ringHead]) > accelerationWindow {
                 ringHead = (ringHead + 1) % ringCapacity
                 ringCount -= 1
             }
             return Double(ringCount)
         }
+        let snapshot = (eventRate: eventRate, ppt: tuning.ppt, natural: tuning.natural)
 
         // Acceleration curve: maps event rate to multiplier.
         // ~1-2 events/100ms (slow) → 1.2x, ~30+ events (fast) → 4.0x cap
-        let acceleration = 1.0 + min(eventRate / 10.0, 3.0)
+        let acceleration = 1.0 + min(snapshot.eventRate / 10.0, 3.0)
 
         // hiRes=false → delta is in logical lines (ratchet mode, 1 per notch).
         //               Use line-based pixel conversion, don't divide by multiplier.
         // hiRes=true  → delta is in hi-res ticks (free-spin, many per notch).
         //               Use tick-based conversion (already divided by multiplier).
-        let ppt = flagLock.withLock { _hiResPixelsPerTick }
-        let basePx = hiRes ? ppt : 30.0
-        let natural = flagLock.withLock { _naturalScroll }
+        let basePx = hiRes ? snapshot.ppt : 30.0
+        let sign = snapshot.natural ? -1.0 : 1.0
 
-        let scrollY = Double(deltaV) * basePx * acceleration * (natural ? -1.0 : 1.0)
-        let scrollX = Double(deltaX) * basePx * acceleration * (natural ? -1.0 : 1.0)
+        let scrollY = Double(deltaV) * basePx * acceleration * sign
+        let scrollX = Double(deltaX) * basePx * acceleration * sign
         smoother.accumulate(deltaY: scrollY, deltaX: scrollX)
     }
 
@@ -204,27 +385,25 @@ final class ScrollInterceptor: @unchecked Sendable {
     // MARK: - Start / Stop
 
     func start() {
-        lock.lock()
-        guard !_isRunning else {
-            lock.unlock()
-            return
-        }
-        lock.unlock()
+        guard !isRunning else { return }
 
         // Check accessibility permission. Onboarding owns the prompt; a device
         // load must never raise the system dialog on its own.
-        guard AXIsProcessTrusted() else {
-            logger.warning("[ScrollInterceptor] Cannot start: Accessibility permission not granted")
+        guard permissionCheck() else {
+            MXLog.scroll.warning("[ScrollInterceptor] Cannot start: Accessibility permission not granted")
             return
         }
-
-        lock.lock()
-        _isRunning = true
-        _generation += 1
-        let generation = _generation
-        lock.unlock()
+        guard let generation = tapLifecycle.beginStart(permissionGranted: true) else { return }
 
         smoother.start()
+
+        if let override = tapInstallOverride {
+            if !override(generation) {
+                tapLifecycle.failStart(generation: generation)
+            }
+            MXLog.scroll.info("[ScrollInterceptor] Started")
+            return
+        }
 
         // Create the event tap on a dedicated background thread
         let thread = Thread { [weak self] in
@@ -241,18 +420,12 @@ final class ScrollInterceptor: @unchecked Sendable {
         self.tapThread = thread
         lock.unlock()
 
-        logger.info("[ScrollInterceptor] Started")
+        MXLog.scroll.info("[ScrollInterceptor] Started")
     }
 
     func stop() {
+        guard tapLifecycle.beginStop() != nil else { return }
         lock.lock()
-        guard _isRunning else {
-            lock.unlock()
-            return
-        }
-        // Invalidate the generation first so a concurrent late install
-        // cleans itself up instead of leaking.
-        _generation += 1
         let port = _machPort
         let source = runLoopSource
         let runLoop = tapRunLoop
@@ -278,9 +451,8 @@ final class ScrollInterceptor: @unchecked Sendable {
         runLoopSource = nil
         tapRunLoop = nil
         tapThread = nil
-        _isRunning = false
         lock.unlock()
-        logger.info("[ScrollInterceptor] Stopped")
+        MXLog.scroll.info("[ScrollInterceptor] Stopped")
     }
 
     // MARK: - Event Tap Setup
@@ -302,33 +474,26 @@ final class ScrollInterceptor: @unchecked Sendable {
             callback: scrollEventCallback,
             userInfo: refcon
         ) else {
-            logger.error("[ScrollInterceptor] Failed to create CGEventTap — check Accessibility permission")
-            lock.lock()
-            // Only clear running state if no newer start/stop superseded us.
-            if _generation == generation {
-                _isRunning = false
-            }
-            lock.unlock()
+            MXLog.scroll.error("[ScrollInterceptor] Failed to create CGEventTap — check Accessibility permission")
+            tapLifecycle.failStart(generation: generation)
             return false
         }
 
-        lock.lock()
-        guard _generation == generation && _isRunning else {
-            lock.unlock()
+        guard tapLifecycle.isCurrent(generation: generation) else {
             // Stale: stop() already ran. Tear down immediately so nothing leaks.
             CFMachPortInvalidate(port)
             return false
         }
+        lock.lock()
         _machPort = port
         lock.unlock()
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        lock.lock()
-        guard _generation == generation && _isRunning else {
-            lock.unlock()
+        guard tapLifecycle.isCurrent(generation: generation) else {
             CFMachPortInvalidate(port)
             return false
         }
+        lock.lock()
         runLoopSource = source
         lock.unlock()
 
@@ -360,7 +525,7 @@ private func scrollEventCallback(
             let interceptor = Unmanaged<ScrollInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
             if let port = interceptor.machPort {
                 CGEvent.tapEnable(tap: port, enable: true)
-                debugLog("[ScrollInterceptor] Re-enabled event tap after timeout")
+                MXLog.scroll.warning("[Scroll] tap.reEnabled reason=timeout")
             }
         }
         return Unmanaged.passUnretained(event)
@@ -384,30 +549,38 @@ private func scrollEventCallback(
 
     // Skip our own synthetic events (prevent re-entry)
     let userData = event.getIntegerValueField(.eventSourceUserData)
-    if userData == ScrollInterceptor.syntheticMarker {
+    if ScrollInterceptor.isSyntheticEvent(userData: userData) {
         return Unmanaged.passUnretained(event)
     }
 
     // Skip trackpad events — they already have native smooth scrolling
-    if isTrackpadEvent(event) {
+    if ScrollInterceptor.isTrackpadEvent(event) {
         return Unmanaged.passUnretained(event)
     }
 
     // HID++ hi-res mode: vertical scroll data comes from device notifications, not CGEvent.
     // Suppress vertical scroll events, but pass through horizontal-only events (thumb wheel)
     // since the thumb wheel (0x2150) does not support HID++ target mode.
-    if interceptor.hiResActive {
-        let lineY = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
-        if lineY != 0 {
-            // Vertical scroll — suppress (data arriving via HID++ notifications)
-            return nil
-        }
-        // Horizontal-only (thumb wheel) — fall through to process normally
+    let nativeLineY = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+    let decision = interceptor.nativeScrollDecision(lineY: nativeLineY)
+    switch decision {
+    case .suppress:
+        return nil
+    case let .fallback(owner):
+        // No recent HID++ wheel data: the device is back on the native
+        // HID path (sleep, reset, or reconnect cleared target mode).
+        // Release suppression and let the fallback smoother handle it.
+        MXLog.scroll.warning(
+            "[Scroll] hires.fallback reason=noRecentHiRes owner=\(ScrollInterceptor.short(owner), privacy: .public)"
+        )
+        ScrollInterceptor.notifyNeedsRearm(owner: owner)
+    case .passThrough:
+        break
     }
 
     // Fallback: use integer line deltas when hi-res mode is not active.
     // Scale to pixels (1 line ≈ 10px matches macOS default scroll distance).
-    let lineY = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+    let lineY = nativeLineY
     let lineX = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
 
     let scrollY = lineY * 10.0
@@ -430,22 +603,37 @@ private func scrollEventCallback(
 
 // MARK: - Trackpad Detection
 
-/// Detect whether a scroll event came from a trackpad (vs. a mouse).
-/// Trackpad events have phase fields set; mouse scroll events don't.
-private func isTrackpadEvent(_ event: CGEvent) -> Bool {
-    let scrollPhase = event.getDoubleValueField(.scrollWheelEventScrollPhase)
-    let momentumPhase = event.getDoubleValueField(.scrollWheelEventMomentumPhase)
-
-    // If either phase field is non-zero, it's a trackpad gesture
-    if scrollPhase != 0.0 || momentumPhase != 0.0 {
-        return true
+extension ScrollInterceptor {
+    /// A native wheel event arrived while HID++ hi-res was active: the device
+    /// probably woke from sleep with its target/divert state cleared. Ask the
+    /// device layer to reload its capabilities.
+    static func notifyNeedsRearm(owner: UUID?) {
+        guard let owner else { return }
+        NotificationCenter.default.post(
+            name: .scrollDeviceNeedsRearm,
+            object: nil,
+            userInfo: ["owner": owner]
+        )
     }
 
-    // Also check the continuous flag — trackpads set this
-    let isContinuous = event.getDoubleValueField(.scrollWheelEventIsContinuous)
-    if isContinuous != 0.0 {
-        return true
+    /// Detect whether a scroll event came from a trackpad (or another
+    /// precise-scrolling device) so it always passes through untouched.
+    ///
+    /// Phase, momentum and continuous are integer fields; read them as
+    /// integers. `hasPreciseScrollingDeltas` is the final safety net for
+    /// devices that omit the phase fields.
+    static func isTrackpadEvent(_ event: CGEvent) -> Bool {
+        let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        if scrollPhase != 0 || momentumPhase != 0 {
+            return true
+        }
+        if event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+            return true
+        }
+        if let nsEvent = NSEvent(cgEvent: event), nsEvent.hasPreciseScrollingDeltas {
+            return true
+        }
+        return false
     }
-
-    return false
 }

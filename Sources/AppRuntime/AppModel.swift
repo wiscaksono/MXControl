@@ -16,6 +16,7 @@ public final class AppModel {
     private let permissions: any PermissionsService
     private let scanDelay: Duration
     private let refreshInterval: Duration
+    private let editDelay: Duration
     private var scanTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var pendingChange: Task<Void, Never>?
@@ -32,7 +33,8 @@ public final class AppModel {
         permissions: any PermissionsService = DummyPermissionsService(),
         onboarding: any OnboardingStore = InMemoryOnboardingStore(),
         scanDelay: Duration = .milliseconds(600),
-        refreshInterval: Duration = .milliseconds(500)
+        refreshInterval: Duration = .milliseconds(500),
+        editDelay: Duration = .milliseconds(80)
     ) {
         self.state = state
         self.service = service
@@ -40,6 +42,7 @@ public final class AppModel {
         self.onboarding = onboarding
         self.scanDelay = scanDelay
         self.refreshInterval = refreshInterval
+        self.editDelay = editDelay
         observeDeviceChanges()
         startRefreshLoop()
     }
@@ -72,17 +75,42 @@ public final class AppModel {
             + "input=\(state.permissions.inputMonitoring.label) "
             + "bluetooth=\(state.permissions.bluetooth.label) "
             + "onboarding=\(onboarding.isFinished)"
-        logger.info("[App] permissions \(permissionSummary, privacy: .public)")
+        let version = state.version
+        logger.notice(
+            "[App] launch version=\(version, privacy: .public) \(permissionSummary, privacy: .public)"
+        )
 
-        guard state.permissions.requiredGranted, onboarding.isFinished else { return }
-        refresh()
+        guard state.permissions.requiredGranted, onboarding.isFinished else {
+            logger.info("[App] scan.skip reason=permissions-or-onboarding")
+            return
+        }
+        refresh(source: "launch")
+    }
+
+    /// System wake: devices lose volatile HID++ state (diverts, hi-res wheel
+    /// target, SmartShift mode). Reprobe and reload capabilities, the same
+    /// path as the manual refresh button.
+    public func handleWake() {
+        logger.notice("[App] wake")
+        Task { @MainActor in
+            await refreshPermissions()
+            guard state.permissions.requiredGranted, onboarding.isFinished else { return }
+            refresh(force: true, source: "wake")
+        }
     }
 
     /// Permissions are the single source of truth: if a required grant is
     /// missing, onboarding stays up and discovery stays off.
     public func refreshPermissions() async {
-        state.permissions = await permissions.status()
+        let previous = state.permissions
+        let next = await permissions.status()
+        state.permissions = next
         state.showsOnboarding = !state.permissions.requiredGranted || !onboarding.isFinished
+        if previous != next {
+            logger.info(
+                "[App] permissions accessibility=\(next.accessibility.label, privacy: .public) input=\(next.inputMonitoring.label, privacy: .public) bluetooth=\(next.bluetooth.label, privacy: .public) required=\(next.requiredGranted, privacy: .public)"
+            )
+        }
     }
 
     private func finishOnboarding() {
@@ -92,7 +120,8 @@ public final class AppModel {
         }
         onboarding.markFinished()
         state.showsOnboarding = false
-        refresh()
+        logger.notice("[App] action=finishOnboarding")
+        refresh(source: "onboarding")
     }
 
     public func handle(_ action: UIAction) {
@@ -106,22 +135,35 @@ public final class AppModel {
         }
     }
 
+    private func openDevice(_ id: DeviceID) {
+        guard state.details[id] != nil else { return }
+        state.route = .device(id)
+        logger.notice("[App] action=openDevice device=\(id.description, privacy: .public)")
+    }
+
     private func handleEdit(_ action: UIAction) {
         switch action {
         case let .openDevice(id):
-            state.route = .device(id)
+            openDevice(id)
         case .openGeneral:
             state.route = .general
+            logger.notice("[App] action=openGeneral")
         case .back:
             state.route = .root
+            logger.info("[App] action=back")
         case let .toggle(itemID):
             state.toggleItem(itemID)
+            logger.notice("[App] action=toggle item=\(itemID, privacy: .public)")
             pushChange(itemID)
         case let .setSlider(itemID, value):
             state.setSlider(itemID, to: value)
             pushChange(itemID)
         case let .selectOption(itemID, index):
             state.selectOption(itemID, index: index)
+            logger
+                .notice(
+                    "[App] action=selectOption item=\(itemID, privacy: .public) index=\(index, privacy: .public)"
+                )
             pushChange(itemID)
         case let .activate(itemID):
             activate(itemID)
@@ -130,8 +172,19 @@ public final class AppModel {
             // them here would flip Launch at login in the UI without touching
             // SMAppService.
             state.warning = nil
+            logger.notice("[App] action=resetAll requested")
             Task { @MainActor in
-                guard let snapshot = await service.clearSettings() else { return }
+                let startedAt = ContinuousClock.now
+                guard let snapshot = await service.clearSettings() else {
+                    logger.warning("[App] resetAll rejected")
+                    return
+                }
+                let ms = startedAt.duration(to: .now).components.seconds * 1000
+                    + startedAt.duration(to: .now).components.attoseconds / 1_000_000_000_000_000
+                logger
+                    .notice(
+                        "[App] action=resetAll done durationMs=\(ms, privacy: .public) devices=\(snapshot.devices.count, privacy: .public)"
+                    )
                 adopt(snapshot)
             }
         default:
@@ -144,18 +197,20 @@ public final class AppModel {
         case .openPermissionSettings, .openPermissionPane, .relaunchApp:
             break // handled in the app layer, which owns NSWorkspace
         case let .requestPermission(kind):
+            logger.notice("[App] action=requestPermission kind=\(kind.rawValue, privacy: .public)")
             Task { @MainActor in
                 await permissions.request(kind)
                 await refreshPermissions()
             }
         case .refreshPermissions:
+            logger.info("[App] action=refreshPermissions")
             Task { @MainActor in
                 await refreshPermissions()
             }
         case .finishOnboarding:
             finishOnboarding()
         case .refresh:
-            refresh(force: true)
+            refresh(force: true, source: "manual")
         case .quit:
             break // handled in the app layer, which owns NSApp
         default:
@@ -163,22 +218,47 @@ public final class AppModel {
         }
     }
 
-    private func refresh(force: Bool = false) {
+    private func refresh(force: Bool = false, source: String = "auto") {
         guard state.permissions.requiredGranted else {
             state.showsOnboarding = true
+            logger.info("[App] scan.skip source=\(source, privacy: .public) reason=permissions")
             return
         }
-        guard !state.isScanning else { return }
+        guard !state.isScanning else {
+            logger.info("[App] scan.skip source=\(source, privacy: .public) reason=alreadyScanning")
+            return
+        }
         state.beginScan()
+        logger
+            .info(
+                "[App] scan.begin source=\(source, privacy: .public) force=\(force, privacy: .public)"
+            )
 
         scanTask?.cancel()
         scanTask = Task { @MainActor in
-            // Keep the scanning state visible even when the service is instant.
-            try? await Task.sleep(for: scanDelay)
-            guard !Task.isCancelled else { return }
-
+            // Start discovery immediately; keep the scanning state visible for
+            // the minimum display window only if the service was faster.
+            let startedAt = ContinuousClock.now
             let snapshot = await service.scan(force: force)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                logger.info("[App] scan.cancelled source=\(source, privacy: .public)")
+                return
+            }
+
+            let elapsed = startedAt.duration(to: .now)
+            if elapsed < scanDelay {
+                try? await Task.sleep(for: scanDelay - elapsed)
+            }
+            guard !Task.isCancelled else {
+                logger.info("[App] scan.cancelled source=\(source, privacy: .public)")
+                return
+            }
+            let duration = startedAt.duration(to: .now)
+            let ms = duration.components.seconds * 1000
+                + duration.components.attoseconds / 1_000_000_000_000_000
+            logger.info(
+                "[App] scan.finish source=\(source, privacy: .public) devices=\(snapshot.devices.count, privacy: .public) details=\(snapshot.details.count, privacy: .public) warning=\(snapshot.warning ?? "none", privacy: .public) durationMs=\(ms, privacy: .public)"
+            )
             state.finishScan(
                 devices: snapshot.devices,
                 details: snapshot.details,
@@ -199,7 +279,11 @@ public final class AppModel {
 
         let change = DeviceChange(deviceID: deviceID, itemID: itemID, value: .bool(true))
         Task { @MainActor in
-            guard let snapshot = await service.apply(change) else { return }
+            logger.notice("[App] action=activate item=\(itemID, privacy: .public)")
+            guard let snapshot = await service.apply(change) else {
+                logger.warning("[App] activate.rejected item=\(itemID, privacy: .public)")
+                return
+            }
             adopt(snapshot)
         }
     }
@@ -228,12 +312,20 @@ public final class AppModel {
         case "general.batteryAlerts":
             if case let .bool(enabled) = state.settingValue(itemID) {
                 GeneralSettings.batteryAlertsEnabled = enabled
+                logger
+                    .notice(
+                        "[App] preference item=\(itemID, privacy: .public) value=\(enabled, privacy: .public)"
+                    )
             }
         case "general.batteryThreshold":
             if case let .picker(index) = state.settingValue(itemID),
                GeneralSettings.batteryThresholdOptions.indices.contains(index)
             {
                 GeneralSettings.batteryThreshold = GeneralSettings.batteryThresholdOptions[index]
+                logger
+                    .notice(
+                        "[App] preference item=\(itemID, privacy: .public) value=\(GeneralSettings.batteryThreshold, privacy: .public)"
+                    )
             }
         case "general.hideMenuBarIcon":
             // Session-only: the controller owns the status item and clears
@@ -245,20 +337,37 @@ public final class AppModel {
     }
 
     private func pushDeviceChange(_ itemID: String) {
+        // Capture the target device and value when the edit happens. Reading
+        // the route after the debounce dropped the write whenever the user
+        // navigated away within the delay.
+        guard case let .device(deviceID) = state.route,
+              let value = state.settingValue(itemID) else { return }
+
         changeGeneration &+= 1
         let generation = changeGeneration
         lastChangeAt = Date()
+        let change = DeviceChange(deviceID: deviceID, itemID: itemID, value: value)
 
         pendingChange?.cancel()
         pendingChange = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, generation == changeGeneration,
-                  case let .device(deviceID) = state.route,
-                  let value = state.settingValue(itemID) else { return }
+            try? await Task.sleep(for: editDelay)
+            guard !Task.isCancelled, generation == changeGeneration else { return }
 
-            let change = DeviceChange(deviceID: deviceID, itemID: itemID, value: value)
-            guard let snapshot = await service.apply(change),
-                  generation == changeGeneration else { return }
+            logger.notice(
+                "[App] edit.apply device=\(deviceID.description, privacy: .public) item=\(itemID, privacy: .public) value=\(String(describing: value), privacy: .public)"
+            )
+            let snapshot = await service.apply(change)
+            guard generation == changeGeneration else { return }
+            guard let snapshot else {
+                logger.warning(
+                    "[App] edit.rejected device=\(deviceID.description, privacy: .public) item=\(itemID, privacy: .public)"
+                )
+                // Revert the optimistic UI value to what the device really holds.
+                if let current = await service.refresh(), generation == changeGeneration {
+                    adoptIfChanged(current)
+                }
+                return
+            }
             adopt(snapshot)
         }
     }
@@ -297,6 +406,7 @@ extension AppModel {
     /// the device quiet when the app sits in the menu bar.
     public func setUIActive(_ active: Bool) {
         isUIActive = active
+        logger.info("[App] popover active=\(active, privacy: .public)")
         guard active else { return }
 
         Task { @MainActor in
@@ -305,7 +415,7 @@ extension AppModel {
 
             // Discovery is a user action: the popover is open right now.
             if state.devices.isEmpty, !state.isScanning {
-                refresh()
+                refresh(source: "popover")
                 return
             }
 
@@ -345,6 +455,9 @@ extension AppModel {
             warning: state.warning
         )
         guard snapshot != current else { return }
+        logger.info(
+            "[App] snapshot.update devices=\(snapshot.devices.count, privacy: .public) details=\(snapshot.details.count, privacy: .public) warning=\(snapshot.warning ?? "none", privacy: .public)"
+        )
         adopt(snapshot)
     }
 }
